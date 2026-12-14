@@ -10,6 +10,7 @@ from drf_spectacular.utils import extend_schema, OpenApiParameter
 from drf_spectacular.types import OpenApiTypes
 
 from .models import ChatRoom, ChatMessage
+from .notify import notify_chat_message
 from .serializers import (
     ChatRoomSerializer, ChatMessageSerializer,
     CreateChatRoomSerializer, SendMessageSerializer
@@ -326,6 +327,8 @@ image: <file>
                 )
             except Exception:
                 pass
+
+            notify_chat_message(room, request.user, message.text or "")
             
             result_serializer = ChatMessageSerializer(message, context={'request': request})
             return Response(result_serializer.data, status=status.HTTP_201_CREATED)
@@ -335,6 +338,20 @@ image: <file>
                 {'error': 'Чат не найден'},
                 status=status.HTTP_404_NOT_FOUND
             )
+
+
+class ChatUnreadCountView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    @extend_schema(summary='Количество непрочитанных сообщений', tags=['Chat'])
+    def get(self, request):
+        from .models import ChatMessage, ChatRoom
+        rooms = ChatRoom.objects.filter(participants=request.user)
+        count = ChatMessage.objects.filter(
+            room__in=rooms,
+            is_read=False,
+        ).exclude(sender=request.user).count()
+        return Response({'unread_count': count})
 
 
 class MarkAsReadView(APIView):

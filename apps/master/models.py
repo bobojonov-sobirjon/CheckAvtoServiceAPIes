@@ -50,11 +50,53 @@ class Master(models.Model):
     working_time = models.CharField(max_length=100, default='', verbose_name='Рабочее время')
     
     description = models.TextField(blank=True, verbose_name='Описание', null=True)
+
+    # Онлайн-оплата заказа: деньги на Robokassa-магазин ЭТОЙ мастерской (не CheckAuto).
+    # CheckAuto .env Robokassa — только пополнение баланса мастеров/кошелька.
+    robokassa_enabled = models.BooleanField(
+        default=False,
+        verbose_name='Приём карты включён',
+        help_text='Вкл. только если у мастерской свои MerchantLogin + Пароль #1/#2.',
+    )
+    robokassa_merchant_login = models.CharField(
+        max_length=128,
+        blank=True,
+        default='',
+        verbose_name='Robokassa MerchantLogin',
+    )
+    robokassa_password1 = models.CharField(
+        max_length=128,
+        blank=True,
+        default='',
+        verbose_name='Robokassa Пароль #1',
+    )
+    robokassa_password2 = models.CharField(
+        max_length=128,
+        blank=True,
+        default='',
+        verbose_name='Robokassa Пароль #2',
+    )
+    robokassa_is_test = models.BooleanField(
+        default=False,
+        verbose_name='Robokassa тестовый режим',
+    )
+    robokassa_hash_alg = models.CharField(
+        max_length=16,
+        blank=True,
+        default='md5',
+        verbose_name='Robokassa hash (md5/sha256/...)',
+    )
     
     # Временные метки
     created_at = models.DateTimeField(auto_now_add=True, verbose_name='Дата создания')
     updated_at = models.DateTimeField(auto_now=True, verbose_name='Дата обновления')
     last_activity = models.DateTimeField(null=True, blank=True, verbose_name='Последняя активность')
+    promoted_until = models.DateTimeField(
+        null=True,
+        blank=True,
+        verbose_name='Продвижение до',
+        help_text='До этой даты мастерская показывается выше в списке.',
+    )
     
     class Meta:
         verbose_name = 'Мастер'
@@ -80,6 +122,37 @@ class Master(models.Model):
     def completion_rate(self):
         """Процент выполнения заказов"""
         return 0  # Поле удалено, всегда возвращаем 0
+
+    def owner_robokassa_user(self):
+        """Владелец магазина — одна Robokassa на все его мастерские."""
+        return self.user
+
+    def has_robokassa_credentials(self) -> bool:
+        owner = self.owner_robokassa_user()
+        if owner is not None and hasattr(owner, 'has_robokassa_credentials'):
+            return bool(owner.has_robokassa_credentials())
+        return bool(
+            (self.robokassa_merchant_login or '').strip()
+            and (self.robokassa_password1 or '').strip()
+            and (self.robokassa_password2 or '').strip()
+        )
+
+    def accepts_card_payment(self) -> bool:
+        """Карта → Robokassa владельца магазина (не CheckAuto)."""
+        try:
+            from apps.accounts.fake_payments import payments_are_fake
+            if payments_are_fake():
+                return True
+        except Exception:
+            pass
+        owner = self.owner_robokassa_user()
+        if owner is not None and hasattr(owner, 'accepts_card_payment'):
+            return bool(owner.accepts_card_payment())
+        return bool(self.robokassa_enabled and self.has_robokassa_credentials())
+
+    def is_promoted(self) -> bool:
+        from django.utils import timezone
+        return bool(self.promoted_until and self.promoted_until > timezone.now())
 
 
 class MasterImage(models.Model):

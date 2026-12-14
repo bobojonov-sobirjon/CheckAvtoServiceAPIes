@@ -1,4 +1,9 @@
 from django.urls import path
+from .notifications import (
+    NotificationListView,
+    NotificationUnreadCountView,
+    NotificationMarkReadView,
+)
 from .api.views import (
     LoginView, CheckSMSCodeView, SMSServiceStatusView,
     UserDetailsView, UserDetailsByIdView, FAQListView, UpdateTelegramChatIdView,
@@ -8,6 +13,8 @@ from .api.views import (
     SbpWebhookView,
     SbpConfirmByTrxView,
     AlfaGetOrderStatusExtendedView,
+    RobokassaResultView,
+    OwnerRobokassaView,
     OwnerTopUpMasterBalanceView,
     MasterAvailableBalanceView,
     MasterWithdrawalCreateView,
@@ -44,6 +51,8 @@ urlpatterns = [
     path('balance/sbp-webhook/', SbpWebhookView.as_view(), name='balance_sbp_webhook'),
     path('balance/sbp-confirm-by-trx/', SbpConfirmByTrxView.as_view(), name='balance_sbp_confirm_by_trx'),
     path('balance/alfa-order-status/', AlfaGetOrderStatusExtendedView.as_view(), name='balance_alfa_order_status'),
+    path('balance/robokassa/result/', RobokassaResultView.as_view(), name='robokassa_result'),
+    path('owner/robokassa/', OwnerRobokassaView.as_view(), name='owner_robokassa'),
     path('balance/master-topup/', OwnerTopUpMasterBalanceView.as_view(), name='balance_master_topup'),
     path('balance/master-available/', MasterAvailableBalanceView.as_view(), name='balance_master_available'),
     path('balance/master-withdraw/', MasterWithdrawalCreateView.as_view(), name='balance_master_withdraw'),
@@ -53,4 +62,7 @@ urlpatterns = [
     # Push devices
     path('devices/', UserDeviceListCreateView.as_view(), name='user_devices'),
     path('devices/<int:device_id>/', UserDeviceDetailView.as_view(), name='user_device_detail'),
+    path('notifications/', NotificationListView.as_view(), name='app_notifications'),
+    path('notifications/unread-count/', NotificationUnreadCountView.as_view(), name='app_notifications_unread'),
+    path('notifications/<int:notification_id>/read/', NotificationMarkReadView.as_view(), name='app_notification_read'),
 ]

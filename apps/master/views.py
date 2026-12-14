@@ -417,6 +417,7 @@ class MasterListView(APIView):
             return Response([], status=status.HTTP_200_OK)
         
         # Сериализуем результаты
+        masters = _promoted_first(masters)
         serializer = MasterSerializer(masters, many=True, context={'request': request})
         return Response(serializer.data, status=status.HTTP_200_OK)
     
@@ -1440,8 +1441,73 @@ GET /api/master/masters/by-user/?service_items=Шиномонтаж&category=1&c
         print(f"ИТОГО мастеров после всех фильтров: {masters.count() if hasattr(masters, 'count') else len(masters)}")
         print(f"{'='*60}\n")
         
+        masters = _promoted_first(masters)
         serializer = MasterSerializer(masters, many=True, context={'request': request})
         return Response(serializer.data, status=status.HTTP_200_OK)
+
+
+def _promoted_first(masters):
+    from django.utils import timezone
+    now = timezone.now()
+    items = list(masters)
+    items.sort(
+        key=lambda m: (
+            0 if getattr(m, 'promoted_until', None) and m.promoted_until > now else 1,
+        )
+    )
+    return items
+
+
+class MasterPromoteView(APIView):
+    """Owner: поднять мастерскую в списке на 7 дней за 990 ₽ с гарантийного баланса."""
+
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, master_id):
+        if not request.user.groups.filter(name='Owner').exists():
+            return Response(
+                {'error': 'Продвижение доступно только владельцу сервиса'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        try:
+            master = Master.objects.get(id=master_id, user=request.user)
+        except Master.DoesNotExist:
+            return Response({'error': 'Мастерская не найдена'}, status=status.HTTP_404_NOT_FOUND)
+
+        from datetime import timedelta
+        from decimal import Decimal
+        from django.utils import timezone
+        from apps.accounts.models import UserBalance
+
+        price = Decimal('990.00')
+        balance = UserBalance.get_or_create_balance(request.user)
+        if balance.amount < price:
+            return Response(
+                {
+                    'error': 'insufficient_balance',
+                    'message': 'Недостаточно средств. Продвижение стоит 990 ₽.',
+                    'current_balance': str(balance.amount),
+                    'required_amount': '990.00',
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if not balance.deduct_amount(price):
+            return Response(
+                {'error': 'insufficient_balance', 'message': 'Не удалось списать 990 ₽'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        master.promoted_until = timezone.now() + timedelta(days=7)
+        master.save(update_fields=['promoted_until', 'updated_at'])
+        balance.refresh_from_db()
+        return Response(
+            {
+                'success': True,
+                'message': 'Мастерская поднята на 7 дней',
+                'promoted_until': master.promoted_until.isoformat(),
+                'balance_after': str(balance.amount),
+            },
+            status=status.HTTP_200_OK,
+        )
 
 
 class AddServiceItemsView(APIView):
@@ -1903,6 +1969,117 @@ class DeleteMasterImageView(APIView):
             {'message': 'Изображение успешно удалено'},
             status=status.HTTP_204_NO_CONTENT
         )
+
+
+
+class WorkshopEmployeeDetailView(APIView):
+    """Детали сотрудника мастерской: заказы, рейтинг, отзывы, фото работ."""
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        master_id = request.query_params.get('master_id')
+        user_id = request.query_params.get('user_id')
+        if not master_id or not user_id:
+            return Response(
+                {'error': 'master_id и user_id обязательны'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        try:
+            master_id = int(master_id)
+            user_id = int(user_id)
+        except ValueError:
+            return Response({'error': 'Неверный формат id'}, status=status.HTTP_400_BAD_REQUEST)
+
+        try:
+            master = Master.objects.get(id=master_id)
+        except Master.DoesNotExist:
+            return Response({'error': 'Мастерская не найдена'}, status=status.HTTP_404_NOT_FOUND)
+
+        emp_link = (
+            MasterEmployee.objects.filter(master=master, employee_id=user_id)
+            .select_related('employee')
+            .first()
+        )
+        if not emp_link and master.user_id != user_id:
+            return Response({'error': 'Сотрудник не найден в этой мастерской'}, status=status.HTTP_404_NOT_FOUND)
+
+        from django.contrib.auth import get_user_model
+        from apps.order.models import Order, OrderStatus, Review, UserRating, OrderWorkCompletionImage
+
+        User = get_user_model()
+        try:
+            employee = User.objects.get(id=user_id)
+        except User.DoesNotExist:
+            return Response({'error': 'Пользователь не найден'}, status=status.HTTP_404_NOT_FOUND)
+
+        orders_qs = (
+            Order.objects.filter(master=master)
+            .filter(
+                Q(assigned_employee_id=user_id)
+                | Q(masters__id=user_id)
+            )
+            .distinct()
+            .order_by('-created_at')
+        )
+        completed = orders_qs.filter(status=OrderStatus.COMPLETED)
+        rating = UserRating.objects.filter(user=employee).first()
+        reviews_qs = Review.objects.filter(order__in=orders_qs).select_related('order', 'reviewer')
+        reviews_count = reviews_qs.count()
+        reviews = reviews_qs.order_by('-created_at')[:50]
+        photos = []
+        for img in OrderWorkCompletionImage.objects.filter(order__in=completed).order_by('-created_at')[:40]:
+            try:
+                url = request.build_absolute_uri(img.image.url) if img.image else None
+            except Exception:
+                url = None
+            if url:
+                photos.append({'id': img.id, 'order_id': img.order_id, 'url': url, 'created_at': img.created_at})
+
+        from apps.order.serializers import OrderSerializer
+
+        order_list = OrderSerializer(orders_qs[:40], many=True, context={'request': request}).data
+        review_list = []
+        for r in reviews:
+            review_list.append({
+                'id': r.id,
+                'rating': r.rating,
+                'comment': r.comment,
+                'order_id': r.order_id,
+                'created_at': r.created_at,
+                'author': r.reviewer.get_full_name() if r.reviewer_id else '',
+            })
+
+        avatar_url = None
+        try:
+            if getattr(employee, 'avatar', None):
+                avatar_url = request.build_absolute_uri(employee.avatar.url)
+        except Exception:
+            avatar_url = None
+
+        return Response({
+            'employee': {
+                'id': employee.id,
+                'full_name': employee.get_full_name(),
+                'first_name': employee.first_name,
+                'last_name': employee.last_name,
+                'phone_number': employee.phone_number,
+                'avatar': avatar_url,
+                'private_id': getattr(employee, 'private_id', None),
+                'average_rating': float(rating.average_rating) if rating else 0.0,
+            },
+            'workshop': {'id': master.id, 'name': master.name},
+            'stats': {
+                'orders_total': orders_qs.count(),
+                'orders_completed': completed.count(),
+                'reviews_count': reviews_count,
+                'photos_count': len(photos),
+            },
+            'orders': order_list,
+            'reviews': review_list,
+            'photos': photos,
+        })
+
 
 
 class MasterEmployeeListView(APIView):

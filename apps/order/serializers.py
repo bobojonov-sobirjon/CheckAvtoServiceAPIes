@@ -7,6 +7,7 @@ from .models import (
     OrderPriority,
     OrderType,
     OrderPaymentStatus,
+    OrderPaymentMethod,
     Rating,
     OrderService,
     Review,
@@ -40,6 +41,11 @@ class OrderSerializer(serializers.ModelSerializer):
     reviews = serializers.SerializerMethodField()
     average_rating = serializers.SerializerMethodField()
     payment = serializers.SerializerMethodField()
+    payment_status = serializers.CharField(read_only=True)
+    payment_method = serializers.CharField(read_only=True)
+    work_photos = serializers.SerializerMethodField()
+    timeline = serializers.SerializerMethodField()
+    assigned_employee_data = serializers.SerializerMethodField()
     room_id = serializers.IntegerField(source='chat_room_id', read_only=True)
     completion_pin = serializers.SerializerMethodField(read_only=True)
 
@@ -50,18 +56,25 @@ class OrderSerializer(serializers.ModelSerializer):
             'car_data', 'category_data',
             'text', 'status', 'status_display', 'priority', 'priority_display',
             'location', 'latitude', 'longitude', 'master', 'masters',
+            'assigned_employee', 'assigned_employee_data',
             'scheduled_date', 'scheduled_time_start', 'scheduled_time_end',
             'accepted_at', 'on_the_way_started_at', 'arrived_at',
-            'discount', 'services', 'reviews', 'average_rating', 'payment', 'room_id',
+            'work_started_at', 'completed_at',
+            'master_response_deadline',
+            'discount', 'services', 'work_photos', 'timeline',
+            'reviews', 'average_rating', 'payment', 'payment_status', 'payment_method',
+            'room_id',
             'completion_pin',
             'created_at', 'updated_at'
         ]
-        read_only_fields = ['id', 'created_at', 'updated_at']
+        read_only_fields = ['id', 'created_at', 'updated_at', 'assigned_employee']
     
     def get_user(self, obj):
         return UserSerializer(obj.user, context=self.context).data
     
     def get_master(self, obj):
+        if not obj.master_id:
+            return None
         return MasterSerializer(obj.master, context=self.context).data
     
     def get_masters(self, obj):
@@ -80,22 +93,38 @@ class OrderSerializer(serializers.ModelSerializer):
             for user in masters
         ]
 
+    def get_assigned_employee_data(self, obj):
+        user = obj.assigned_employee
+        if not user:
+            return None
+        req = self.context.get('request')
+        rating = UserRating.objects.filter(user=user).first()
+        return {
+            'id': user.id,
+            'private_id': user.private_id,
+            'full_name': user.get_full_name(),
+            'phone_number': user.phone_number,
+            'avatar': req.build_absolute_uri(user.avatar.url) if req and user.avatar else (
+                user.avatar.url if user.avatar else None
+            ),
+            'average_rating': float(rating.average_rating) if rating else 0.0,
+        }
+
     def get_completion_pin(self, obj):
-        """PIN только владельцу заказа и только в статусе «в работе»."""
+        """PIN только владельцу заказа, пока работа не завершена."""
         req = self.context.get('request')
         if not req or not getattr(req.user, 'is_authenticated', False):
             return None
         if obj.user_id != req.user.id:
             return None
-        if obj.status != OrderStatus.IN_PROGRESS:
+        if not obj.completion_pin:
             return None
-        return obj.completion_pin or None
-    
-    def get_car_data(self, obj):
-        return CarSerializer(obj.car, many=True, context=self.context).data
-    
-    def get_category_data(self, obj):
-        return CategorySerializer(obj.category, many=True, context=self.context).data
+        if obj.status in (
+            OrderStatus.ARRIVED,
+            OrderStatus.IN_PROGRESS,
+        ):
+            return obj.completion_pin
+        return None
     
     def get_car_data(self, obj):
         """Получить данные машин"""
@@ -124,28 +153,143 @@ class OrderSerializer(serializers.ModelSerializer):
         ]
     
     def get_services(self, obj):
-        """Получить услуги заказа"""
-        from apps.master.serializers import MasterServiceItemsSerializer
-        
+        """Услуги заказа с ценами (для клиента и мастера)."""
         order_services = obj.order_services.all().select_related('master_service_item')
+        items = []
+        for os in order_services:
+            msi = os.master_service_item
+            if not msi:
+                continue
+            items.append(
+                {
+                    'id': msi.id,
+                    'order_service_id': os.id,
+                    'name': msi.name,
+                    'price_from': str(msi.price_from),
+                    'price_to': str(msi.price_to),
+                    'category_id': msi.category_id,
+                }
+            )
+        return items
+
+    def get_work_photos(self, obj):
+        req = self.context.get('request')
+        photos = []
+        for img in obj.work_completion_images.all().order_by('created_at'):
+            url = None
+            try:
+                if img.image:
+                    url = req.build_absolute_uri(img.image.url) if req else img.image.url
+            except Exception:
+                url = None
+            photos.append(
+                {
+                    'id': img.id,
+                    'url': url,
+                    'created_at': img.created_at,
+                }
+            )
+        return photos
+
+    def get_timeline(self, obj):
+        """Единый таймлайн статусов с метками времени."""
+        def _iso(value):
+            return value.isoformat() if value is not None else None
+
         return [
-            MasterServiceItemsSerializer(os.master_service_item).data
-            for os in order_services if os.master_service_item
+            {'id': 'pending', 'title': 'Заявка размещена', 'at': _iso(obj.created_at)},
+            {'id': 'accepted', 'title': 'Мастер принял', 'at': _iso(obj.accepted_at)},
+            {'id': 'on_the_way', 'title': 'Мастер выехал', 'at': _iso(obj.on_the_way_started_at)},
+            {'id': 'arrived', 'title': 'Мастер прибыл', 'at': _iso(obj.arrived_at)},
+            {'id': 'in_progress', 'title': 'Работа начата', 'at': _iso(obj.work_started_at)},
+            {'id': 'completed', 'title': 'Работа завершена', 'at': _iso(obj.completed_at)},
         ]
 
     def get_payment(self, obj):
-        """Оплата заказа: dynamic Alfa form_url + статус intent (если используется)."""
-        pay_url = (getattr(settings, 'SBP_QR_PAY_URL', '') or '').strip()
+        """Оплата заказа: card→Robokassa form_url, cash→подтверждение мастером."""
         intent = obj.sbp_payment_intent
+        shop = obj.master
+        accepts_card = bool(shop.accepts_card_payment()) if shop else False
+        method = obj.payment_method or ''
+        form_url = obj.alfa_form_url or None
+
+        # Always rebuild link with workshop's current Robokassa Password#1.
+        fake_pay = False
+        try:
+            from apps.accounts.fake_payments import payments_are_fake
+            fake_pay = payments_are_fake()
+        except Exception:
+            fake_pay = False
+        if (
+            not fake_pay
+            and method == OrderPaymentMethod.CARD
+            and obj.payment_status == OrderPaymentStatus.PENDING
+            and accepts_card
+            and intent is not None
+        ):
+            try:
+                from decimal import Decimal
+                from apps.accounts.robokassa import (
+                    RobokassaConfigError,
+                    build_payment_url,
+                    format_out_sum,
+                    merchant_from_master,
+                )
+
+                amount = intent.amount if intent.amount is not None else Decimal('0')
+                out_sum = format_out_sum(Decimal(amount))
+                inv_id = int(obj.id)
+                fresh = build_payment_url(
+                    out_sum=out_sum,
+                    inv_id=inv_id,
+                    description=f'CheckAvto заказ #{obj.id}',
+                    shp={'Shp_order': str(obj.id)},
+                    merchant=merchant_from_master(shop),
+                )
+                form_url = fresh
+                if obj.alfa_form_url != fresh:
+                    type(obj).objects.filter(pk=obj.pk).update(
+                        alfa_form_url=fresh,
+                        alfa_order_number=str(inv_id),
+                    )
+                    obj.alfa_form_url = fresh
+                    obj.alfa_order_number = str(inv_id)
+            except (RobokassaConfigError, Exception):
+                pass
+
+        fake = fake_pay
+
         data: dict = {
             'status': obj.payment_status,
+            'method': method or None,
+            'method_display': (
+                'Карта (демо)' if fake and method == OrderPaymentMethod.CARD
+                else 'Карта (Robokassa)' if method == OrderPaymentMethod.CARD
+                else 'Наличные' if method == OrderPaymentMethod.CASH
+                else None
+            ),
+            'accepts_card': accepts_card,
+            'fake': fake,
+            'payment_options': (
+                [
+                    {'id': 'card', 'title': 'Карта (демо)' if fake else 'Карта (Robokassa)'},
+                    {'id': 'cash', 'title': 'Наличные'},
+                ]
+                if accepts_card
+                else [{'id': 'cash', 'title': 'Наличные'}]
+            ),
             'calculated_total': None,
             'amount': None,
             'intent_id': None,
             'sbp_intent_status': None,
             'alfa_order_id': obj.alfa_order_id or None,
             'alfa_order_number': obj.alfa_order_number or None,
-            'form_url': obj.alfa_form_url or None,
+            'form_url': form_url,
+            'cash_confirm_available': (
+                method == OrderPaymentMethod.CASH
+                and obj.status == OrderStatus.COMPLETED
+                and obj.payment_status == OrderPaymentStatus.PENDING
+            ),
         }
         try:
             from .sbp_payment import compute_order_services_total
@@ -157,8 +301,6 @@ class OrderSerializer(serializers.ModelSerializer):
             data['amount'] = str(intent.amount)
             data['intent_id'] = str(intent.id)
             data['sbp_intent_status'] = intent.status
-        # NB: Для заказов используем только form_url (dynamic). Статический pay_url/QR здесь не отдаём,
-        # чтобы клиент не оплатил «мимо» нужного mdOrder.
         return data
     
     def get_reviews(self, obj):
@@ -266,13 +408,26 @@ class OrderCreateSerializer(serializers.ModelSerializer):
         write_only=True,
         help_text="Список ID пользователей-мастеров [1, 2, 3, ...] для назначения на заказ (необязательно)"
     )
+    payment_method = serializers.ChoiceField(
+        choices=OrderPaymentMethod.choices,
+        required=False,
+        allow_blank=True,
+        help_text="card | cash. Если у мастерской нет Robokassa — только cash + accept_cash_only=true",
+    )
+    accept_cash_only = serializers.BooleanField(
+        required=False,
+        default=False,
+        write_only=True,
+        help_text="Подтверждение клиента: согласен оплатить только наличными",
+    )
     
     class Meta:
         model = Order
         fields = [
             'order_type', 'text', 'priority', 'location', 'latitude', 'longitude', 
             'master_id', 'scheduled_date', 'scheduled_time_start', 'scheduled_time_end',
-            'car_list', 'category_list', 'masters_list'
+            'car_list', 'category_list', 'masters_list',
+            'payment_method', 'accept_cash_only',
         ]
         extra_kwargs = {
             'text': {'required': True},
@@ -464,6 +619,36 @@ class OrderCreateSerializer(serializers.ModelSerializer):
             except Master.DoesNotExist:
                 # Эта ошибка уже обрабатывается в validate_master_id
                 pass
+
+        # Способ оплаты vs Robokassa мастерской
+        accept_cash_only = bool(attrs.get('accept_cash_only'))
+        payment_method = (attrs.get('payment_method') or '').strip()
+        if master_id:
+            shop = Master.objects.filter(id=master_id).first()
+            if shop and not shop.accepts_card_payment():
+                if payment_method and payment_method != OrderPaymentMethod.CASH:
+                    raise serializers.ValidationError({
+                        'payment_method': (
+                            'У этой мастерской не подключена своя Robokassa. '
+                            'Доступна только оплата наличными.'
+                        )
+                    })
+                if not accept_cash_only and payment_method != OrderPaymentMethod.CASH:
+                    raise serializers.ValidationError({
+                        'accept_cash_only': (
+                            'Мастерская принимает только наличные. '
+                            'Подтвердите согласие (accept_cash_only=true).'
+                        )
+                    })
+                attrs['payment_method'] = OrderPaymentMethod.CASH
+            elif shop and shop.accepts_card_payment() and payment_method:
+                if payment_method not in (
+                    OrderPaymentMethod.CARD,
+                    OrderPaymentMethod.CASH,
+                ):
+                    raise serializers.ValidationError({
+                        'payment_method': 'Допустимо: card или cash',
+                    })
         
         return attrs
     
@@ -474,6 +659,7 @@ class OrderCreateSerializer(serializers.ModelSerializer):
         car_list = validated_data.pop('car_list', [])
         category_list = validated_data.pop('category_list', [])
         masters_list = validated_data.pop('masters_list', [])
+        validated_data.pop('accept_cash_only', None)
         
         # Устанавливаем мастера, если указан (direct assignment)
         if master_id:

@@ -17,7 +17,12 @@ class SosIncomingOrdersConsumer(AsyncWebsocketConsumer):
 
     @database_sync_to_async
     def _is_master_user(self, user) -> bool:
-        return bool(getattr(user, "master_profiles", None) and user.master_profiles.exists())
+        profiles = getattr(user, "master_profiles", None)
+        jobs = getattr(user, "master_employments", None)
+        return bool(
+            (profiles is not None and profiles.exists())
+            or (jobs is not None and jobs.exists())
+        )
 
     async def connect(self):
         user = self.scope.get("user")

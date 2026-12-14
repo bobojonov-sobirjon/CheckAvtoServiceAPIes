@@ -40,3 +40,24 @@ class Category(models.Model):
     
     def __str__(self):
         return self.name
+
+
+class OrderCategory(Category):
+    class Meta:
+        proxy = True
+        verbose_name = 'Категория заказа'
+        verbose_name_plural = 'Категории заказов'
+
+
+class MasterCategory(Category):
+    class Meta:
+        proxy = True
+        verbose_name = 'Категория мастера'
+        verbose_name_plural = 'Категории мастеров'
+
+
+class CarCategory(Category):
+    class Meta:
+        proxy = True
+        verbose_name = 'Категория транспорта'
+        verbose_name_plural = 'Категории транспорта'

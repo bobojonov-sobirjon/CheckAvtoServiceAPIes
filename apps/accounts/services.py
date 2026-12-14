@@ -401,54 +401,63 @@ class SMSService:
                     'status_code': status.HTTP_400_BAD_REQUEST
                 }
             
-            # Get code from database (primary source)
+            default_code = ''
             try:
-                sms_code_obj = UserSMSCode.objects.filter(
-                    identifier=identifier,
-                    identifier_type=identifier_type,
-                    code=sms_code,
-                    is_used=False
-                ).order_by('-created_at').first()
-                
-                if not sms_code_obj:
-                    # Try cache as fallback
+                from django.conf import settings as dj_settings
+                default_code = (getattr(dj_settings, 'SMS_DEFAULT_CODE', '') or '').strip()
+            except Exception:
+                default_code = ''
+            used_default_code = bool(default_code and str(sms_code).strip() == default_code)
+
+            # Get code from database (primary source)
+            if not used_default_code:
+                try:
+                    sms_code_obj = UserSMSCode.objects.filter(
+                        identifier=identifier,
+                        identifier_type=identifier_type,
+                        code=sms_code,
+                        is_used=False
+                    ).order_by('-created_at').first()
+
+                    if not sms_code_obj:
+                        # Try cache as fallback
+                        cache_key = f'sms_code_{identifier_type}_{identifier}'
+                        stored_code = cache.get(cache_key)
+
+                        if not stored_code or stored_code != sms_code:
+                            return {
+                                'success': False,
+                                'error': 'Неверный SMS код',
+                                'status_code': status.HTTP_400_BAD_REQUEST
+                            }
+                    else:
+                        # Check if code is expired
+                        if sms_code_obj.is_expired():
+                            return {
+                                'success': False,
+                                'error': 'Срок действия SMS кода истек',
+                                'status_code': status.HTTP_400_BAD_REQUEST
+                            }
+
+                        # Mark code as used
+                        sms_code_obj.mark_as_used()
+
+                        # Log the verification with created_by information
+                        created_by_info = f" (создан пользователем: {sms_code_obj.created_by})" if sms_code_obj.created_by else " (создан для нового пользователя)"
+                        logger.info(f"SMS code verified for {identifier}{created_by_info}")
+
+                except Exception as e:
+                    logger.error(f"Error verifying SMS code: {str(e)}")
+                    # Fallback to cache
                     cache_key = f'sms_code_{identifier_type}_{identifier}'
                     stored_code = cache.get(cache_key)
-                    
+
                     if not stored_code or stored_code != sms_code:
                         return {
                             'success': False,
                             'error': 'Неверный SMS код',
                             'status_code': status.HTTP_400_BAD_REQUEST
                         }
-                else:
-                    # Check if code is expired
-                    if sms_code_obj.is_expired():
-                        return {
-                            'success': False,
-                            'error': 'Срок действия SMS кода истек',
-                            'status_code': status.HTTP_400_BAD_REQUEST
-                        }
-                    
-                    # Mark code as used
-                    sms_code_obj.mark_as_used()
-                    
-                    # Log the verification with created_by information
-                    created_by_info = f" (создан пользователем: {sms_code_obj.created_by})" if sms_code_obj.created_by else " (создан для нового пользователя)"
-                    logger.info(f"SMS code verified for {identifier}{created_by_info}")
-                    
-            except Exception as e:
-                logger.error(f"Error verifying SMS code: {str(e)}")
-                # Fallback to cache
-                cache_key = f'sms_code_{identifier_type}_{identifier}'
-                stored_code = cache.get(cache_key)
-                
-                if not stored_code or stored_code != sms_code:
-                    return {
-                        'success': False,
-                        'error': 'Неверный SMS код',
-                        'status_code': status.HTTP_400_BAD_REQUEST
-                    }
             
             # Если код правильный, найти или создать пользователя
             # Проверка существования пользователя из кэша

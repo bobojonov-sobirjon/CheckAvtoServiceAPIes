@@ -1,10 +1,11 @@
 from django.urls import path
 from .api.views import (
-    MasterProfileView, MasterDetailsView, MasterListView,
+    MasterProfileView, MasterDetailsView, MasterListView, MasterPromoteView,
     MasterEmployeeView, MasterFilterChoicesView, MastersByUserView,
     AddServiceItemsView, UpdateServiceItemView, DeleteServiceItemView,
     AddMasterImagesView, UpdateMasterImageView, DeleteMasterImageView,
     MasterEmployeeListView,
+    WorkshopEmployeeDetailView,
 )
 
 urlpatterns = [
@@ -14,9 +15,11 @@ urlpatterns = [
     path('masters/by-user/', MastersByUserView.as_view(), name='masters-by-user'),
     path('masters/filter-choices/', MasterFilterChoicesView.as_view(), name='master-filter-choices'),
     path('masters/<int:master_id>/', MasterDetailsView.as_view(), name='master-details'),
+    path('masters/<int:master_id>/promote/', MasterPromoteView.as_view(), name='master-promote'),
     
     # Master Employees endpoints
     path('masters/employees/', MasterEmployeeView.as_view(), name='master-employees'),
+    path('employees/detail/', WorkshopEmployeeDetailView.as_view(), name='workshop-employee-detail'),
     path('employees/', MasterEmployeeListView.as_view(), name='master-employee-list'),
     
     # Master Service Items endpoints

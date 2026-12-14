@@ -247,3 +247,10 @@ dmypy.json
 
 # Pyre
 .pyre/
+
+# Flutter lives in its own git repo (nbekuz/auto)
+auto/
+
+# Secrets / binaries
+*.apk
+firebase/

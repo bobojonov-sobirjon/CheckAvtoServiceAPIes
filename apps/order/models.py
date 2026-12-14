@@ -24,11 +24,111 @@ class OrderStatus(models.TextChoices):
 
 
 class MasterCancelReason(models.TextChoices):
-    """Причина отмены мастером после принятия (too_far запрещён в API)"""
+    """Причина отмены мастером после принятия (too_far запрещён в API)."""
     CUSTOMER_NO_SHOW = 'customer_no_show', 'Клиент не вышел / не на месте'
+    CUSTOMER_WRONG_PLACE = 'customer_wrong_place', 'Клиент не там / неверный адрес'
     VEHICLE_NOT_READY = 'vehicle_not_ready', 'Авто не готово к работе'
+    CUSTOMER_ASKED = 'customer_asked', 'Клиент попросил отменить'
     EMERGENCY = 'emergency', 'Форс-мажор'
+    EQUIPMENT = 'equipment', 'Нет нужного оборудования / запчасти'
     OTHER = 'other', 'Другое'
+
+
+class ClientCancelReason(models.TextChoices):
+    """Причина отмены клиентом (группы как в Яндекс, для выездной помощи)."""
+    # Моя инициатива
+    CHANGED_MIND = 'changed_mind', 'Передумал'
+    WRONG_ADDRESS = 'wrong_address', 'Неверный адрес'
+    FOUND_ANOTHER = 'found_another', 'Нашёл другого исполнителя'
+    # Действия мастера
+    MASTER_ASKED_CANCEL = 'master_asked_cancel', 'Мастер попросил отменить'
+    MASTER_LATE = 'master_late', 'Мастер опаздывает'
+    MASTER_NO_RESPONSE = 'master_no_response', 'Мастер не отвечает'
+    MASTER_WRONG_WAY = 'master_wrong_way', 'Мастер ехал не туда'
+    MASTER_NOT_MOVING = 'master_not_moving', 'Мастер не двигался'
+    MASTER_EXTRA_MONEY = 'master_extra_money', 'Мастер просил доплату'
+    # Проблемы сервиса
+    WAIT_TOO_LONG = 'wait_too_long', 'Долгое ожидание'
+    WRONG_MASTER = 'wrong_master', 'Не тот специалист'
+    MASTER_RATING = 'master_rating', 'Рейтинг мастера'
+    SERVICE_PRICE = 'service_price', 'Цена услуг'
+    GEO_PROBLEMS = 'geo_problems', 'Проблемы с геолокацией'
+    OTHER = 'other', 'Другое'
+
+
+# Эти причины считаются виной мастера — штраф с клиента не берём.
+CLIENT_CANCEL_MASTER_FAULT_REASONS = {
+    ClientCancelReason.MASTER_ASKED_CANCEL,
+    ClientCancelReason.MASTER_LATE,
+    ClientCancelReason.MASTER_NO_RESPONSE,
+    ClientCancelReason.MASTER_WRONG_WAY,
+    ClientCancelReason.MASTER_NOT_MOVING,
+    ClientCancelReason.MASTER_EXTRA_MONEY,
+    ClientCancelReason.WRONG_MASTER,
+    ClientCancelReason.WAIT_TOO_LONG,
+    ClientCancelReason.MASTER_RATING,
+    ClientCancelReason.GEO_PROBLEMS,
+}
+
+# Группы для UI отмены (клиент).
+CLIENT_CANCEL_REASON_GROUPS = (
+    (
+        'my_initiative',
+        'Моя инициатива',
+        (
+            ClientCancelReason.CHANGED_MIND,
+            ClientCancelReason.WRONG_ADDRESS,
+            ClientCancelReason.FOUND_ANOTHER,
+        ),
+    ),
+    (
+        'master_actions',
+        'Действия мастера',
+        (
+            ClientCancelReason.MASTER_ASKED_CANCEL,
+            ClientCancelReason.MASTER_LATE,
+            ClientCancelReason.MASTER_NO_RESPONSE,
+            ClientCancelReason.MASTER_WRONG_WAY,
+            ClientCancelReason.MASTER_NOT_MOVING,
+            ClientCancelReason.MASTER_EXTRA_MONEY,
+        ),
+    ),
+    (
+        'service_issues',
+        'Проблемы сервиса',
+        (
+            ClientCancelReason.WAIT_TOO_LONG,
+            ClientCancelReason.WRONG_MASTER,
+            ClientCancelReason.MASTER_RATING,
+            ClientCancelReason.SERVICE_PRICE,
+            ClientCancelReason.GEO_PROBLEMS,
+            ClientCancelReason.OTHER,
+        ),
+    ),
+)
+
+# Группы для UI отмены (мастер).
+MASTER_CANCEL_REASON_GROUPS = (
+    (
+        'client',
+        'Клиент',
+        (
+            MasterCancelReason.CUSTOMER_NO_SHOW,
+            MasterCancelReason.CUSTOMER_WRONG_PLACE,
+            MasterCancelReason.CUSTOMER_ASKED,
+            MasterCancelReason.VEHICLE_NOT_READY,
+        ),
+    ),
+    (
+        'circumstances',
+        'Обстоятельства',
+        (
+            MasterCancelReason.EMERGENCY,
+            MasterCancelReason.EQUIPMENT,
+            MasterCancelReason.OTHER,
+        ),
+    ),
+)
     
 
 class OrderPriority(models.TextChoices):
@@ -44,10 +144,16 @@ class OrderType(models.TextChoices):
 
 
 class OrderPaymentStatus(models.TextChoices):
-    """Оплата заказа (СБП после завершения мастером)"""
+    """Оплата заказа (после завершения мастером)"""
     NONE = 'none', 'Нет'
     PENDING = 'pending', 'Ожидает оплаты'
     PAID = 'paid', 'Оплачено'
+
+
+class OrderPaymentMethod(models.TextChoices):
+    """Способ оплаты заказа"""
+    CARD = 'card', 'Карта (Robokassa)'
+    CASH = 'cash', 'Наличные'
 
 
 class Order(models.Model):
@@ -126,6 +232,15 @@ class Order(models.Model):
         verbose_name='Мастера (пользователи)',
         help_text='Список пользователей-мастеров, назначенных на этот заказ'
     )
+    assigned_employee = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='orders_as_executor',
+        verbose_name='Исполнитель (сотрудник)',
+        help_text='Сотрудник, выбранный после принятия заказа перед выездом',
+    )
 
     chat_room = models.OneToOneField(
         'chat.ChatRoom',
@@ -162,12 +277,20 @@ class Order(models.Model):
         verbose_name='Скидка',
         help_text='Скидка на заказ (в процентах или сумме)'
     )
+    payment_method = models.CharField(
+        max_length=16,
+        choices=OrderPaymentMethod.choices,
+        blank=True,
+        default='',
+        verbose_name='Способ оплаты',
+        help_text='card — Robokassa на счёт магазина; cash — наличные мастеру',
+    )
     payment_status = models.CharField(
         max_length=20,
         choices=OrderPaymentStatus.choices,
         default=OrderPaymentStatus.NONE,
-        verbose_name='Оплата (СБП)',
-        help_text='После complete: pending — QR для клиента; paid — webhook подтвердил оплату',
+        verbose_name='Статус оплаты',
+        help_text='После complete: pending — ждём оплату; paid — карта (Robokassa) или мастер подтвердил наличные',
     )
     sbp_payment_intent = models.ForeignKey(
         'accounts.SbpPaymentIntent',
@@ -233,12 +356,36 @@ class Order(models.Model):
         blank=True,
         verbose_name='Прибытие',
     )
+    work_started_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        verbose_name='Начало работы',
+    )
+    completed_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        verbose_name='Завершение работы',
+    )
     completion_pin = models.CharField(
         max_length=8,
         blank=True,
         default='',
         verbose_name='PIN завершения для клиента',
-        help_text='Генерируется при переходе в «в работе»; клиент вводит при complete',
+        help_text='Генерируется при прибытии / начале работы; клиент видит в заказе и диктует мастеру',
+    )
+    cancel_reason = models.CharField(
+        max_length=64,
+        blank=True,
+        default='',
+        verbose_name='Причина отмены',
+        db_index=True,
+    )
+    cancelled_by = models.CharField(
+        max_length=16,
+        blank=True,
+        default='',
+        verbose_name='Кто отменил',
+        help_text='client | master | system',
     )
 
     class Meta:

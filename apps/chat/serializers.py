@@ -1,3 +1,4 @@
+import os
 from rest_framework import serializers
 from django.contrib.auth import get_user_model
 from .models import ChatRoom, ChatMessage
@@ -22,6 +23,8 @@ class ChatMessageSerializer(serializers.ModelSerializer):
     sender = ChatParticipantSerializer(read_only=True)
     sender_type = serializers.SerializerMethodField()
     file_url = serializers.SerializerMethodField()
+    file_name = serializers.SerializerMethodField()
+    file_size = serializers.SerializerMethodField()
     image_url = serializers.SerializerMethodField()
     audio_url = serializers.SerializerMethodField()
     
@@ -29,7 +32,8 @@ class ChatMessageSerializer(serializers.ModelSerializer):
         model = ChatMessage
         fields = [
             'id', 'room', 'sender', 'sender_type', 'message_type', 'text',
-            'file', 'file_url', 'image', 'image_url', 'audio', 'audio_url',
+            'file', 'file_url', 'file_name', 'file_size',
+            'image', 'image_url', 'audio', 'audio_url',
             'is_read', 'created_at'
         ]
         read_only_fields = ['id', 'sender', 'created_at']
@@ -52,6 +56,19 @@ class ChatMessageSerializer(serializers.ModelSerializer):
             if request:
                 return request.build_absolute_uri(obj.file.url)
             return obj.file.url
+        return None
+
+    def get_file_name(self, obj):
+        if obj.file:
+            return os.path.basename(obj.file.name)
+        return None
+
+    def get_file_size(self, obj):
+        if obj.file:
+            try:
+                return obj.file.size
+            except Exception:
+                return None
         return None
     
     def get_image_url(self, obj):

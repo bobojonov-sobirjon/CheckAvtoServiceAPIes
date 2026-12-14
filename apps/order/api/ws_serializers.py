@@ -11,6 +11,24 @@ def order_to_ws_dict(order: Order) -> dict[str, Any]:
     Minimal, request-independent payload for WebSocket.
     (DRF serializers in this project assume `context['request']` exists.)
     """
+    category_data = [
+        {
+            "id": category.id,
+            "name": category.name,
+            "type_category": category.type_category,
+        }
+        for category in order.category.all()
+    ]
+    car_data = [
+        {
+            "id": car.id,
+            "brand": car.brand,
+            "model": car.model,
+            "year": car.year,
+            "category": car.category.name if car.category_id else None,
+        }
+        for car in order.car.all()
+    ]
     return {
         "id": order.id,
         "order_type": order.order_type,
@@ -24,6 +42,8 @@ def order_to_ws_dict(order: Order) -> dict[str, Any]:
         "created_at": order.created_at.isoformat() if order.created_at else None,
         "room_id": order.chat_room_id,
         "user_id": order.user_id,
+        "category_data": category_data,
+        "car_data": car_data,
     }
 
 

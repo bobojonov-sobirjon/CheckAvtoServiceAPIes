@@ -28,6 +28,11 @@ class MasterSerializer(serializers.ModelSerializer):
     rating_data = serializers.SerializerMethodField()
     masters = serializers.SerializerMethodField()
     distance = serializers.SerializerMethodField()
+    is_promoted = serializers.SerializerMethodField()
+    accepts_card = serializers.SerializerMethodField()
+    payment_options = serializers.SerializerMethodField()
+    robokassa_connected = serializers.SerializerMethodField()
+    robokassa_merchant_login_masked = serializers.SerializerMethodField()
     
     class Meta:
         model = Master
@@ -35,11 +40,17 @@ class MasterSerializer(serializers.ModelSerializer):
             'id', 'user_info', 'name', 'city', 'address', 
             'latitude', 'longitude', 'phone', 'working_time', 'services',
             'description', 'images', 
-            'category_data', 'rating_data', 'masters', 'distance', 'created_at', 'updated_at', 
-            'last_activity'
+            'category_data', 'rating_data', 'masters', 'distance',
+            'robokassa_enabled', 'robokassa_connected',
+            'robokassa_merchant_login_masked', 'robokassa_is_test',
+            'accepts_card', 'payment_options',
+            'created_at', 'updated_at', 
+            'last_activity', 'promoted_until', 'is_promoted',
         ]
         read_only_fields = [
             'id', 'user', 'created_at', 'updated_at', 'last_activity', 'distance',
+            'accepts_card', 'payment_options', 'robokassa_connected',
+            'robokassa_merchant_login_masked', 'promoted_until', 'is_promoted',
         ]
     
     def get_user_info(self, obj):
@@ -52,6 +63,40 @@ class MasterSerializer(serializers.ModelSerializer):
             'is_active': obj.user.is_active,
             'date_joined': obj.user.date_joined
         }
+
+    def get_is_promoted(self, obj):
+        return bool(getattr(obj, 'is_promoted', lambda: False)())
+
+    def get_accepts_card(self, obj):
+        return bool(obj.accepts_card_payment())
+
+    def get_robokassa_connected(self, obj):
+        try:
+            from apps.accounts.fake_payments import payments_are_fake
+            if payments_are_fake():
+                return True
+        except Exception:
+            pass
+        return bool(obj.has_robokassa_credentials())
+
+    def get_robokassa_merchant_login_masked(self, obj):
+        owner = getattr(obj, 'user', None)
+        login = ''
+        if owner is not None:
+            login = (getattr(owner, 'robokassa_merchant_login', '') or '').strip()
+        if not login:
+            login = (obj.robokassa_merchant_login or '').strip()
+        if not login:
+            return ''
+        if len(login) <= 4:
+            return '*' * len(login)
+        return login[:2] + '*' * (len(login) - 4) + login[-2:]
+
+    def get_payment_options(self, obj):
+        opts = [{'id': 'cash', 'title': 'Наличные'}]
+        if obj.accepts_card_payment():
+            opts.insert(0, {'id': 'card', 'title': 'Карта (на счёт владельца)'})
+        return opts
     
     def get_services(self, obj):
         """Получить услуги мастера"""
@@ -399,7 +444,9 @@ class MasterUpdateSerializer(serializers.ModelSerializer):
         model = Master
         fields = [
             'name', 'city', 'address', 'latitude', 'longitude', 'phone', 'working_time',
-            'description',
+            'description', 'robokassa_enabled',
+            'robokassa_merchant_login', 'robokassa_password1', 'robokassa_password2',
+            'robokassa_is_test', 'robokassa_hash_alg',
         ]
         extra_kwargs = {
             'name': {'required': False, 'allow_blank': True},
@@ -410,7 +457,47 @@ class MasterUpdateSerializer(serializers.ModelSerializer):
             'phone': {'required': False},
             'working_time': {'required': False},
             'description': {'required': False, 'allow_blank': True, 'allow_null': True},
+            'robokassa_enabled': {'required': False},
+            'robokassa_merchant_login': {'required': False, 'allow_blank': True},
+            'robokassa_password1': {'required': False, 'allow_blank': True, 'write_only': True},
+            'robokassa_password2': {'required': False, 'allow_blank': True, 'write_only': True},
+            'robokassa_is_test': {'required': False},
+            'robokassa_hash_alg': {'required': False, 'allow_blank': True},
         }
+
+    def update(self, instance, validated_data):
+        # Empty password fields keep previous secrets (UI sends blank = unchanged).
+        for key in ('robokassa_password1', 'robokassa_password2'):
+            if key in validated_data and not str(validated_data.get(key) or '').strip():
+                validated_data.pop(key)
+        login = validated_data.get('robokassa_merchant_login')
+        if login is not None:
+            validated_data['robokassa_merchant_login'] = str(login).strip()
+
+        enabled = validated_data.get('robokassa_enabled', instance.robokassa_enabled)
+        login_final = validated_data.get(
+            'robokassa_merchant_login', instance.robokassa_merchant_login
+        )
+        p1_final = validated_data.get('robokassa_password1', instance.robokassa_password1)
+        p2_final = validated_data.get('robokassa_password2', instance.robokassa_password2)
+        fake = False
+        try:
+            from apps.accounts.fake_payments import payments_are_fake
+            fake = payments_are_fake()
+        except Exception:
+            fake = False
+        if enabled and not fake and not (
+            str(login_final or '').strip()
+            and str(p1_final or '').strip()
+            and str(p2_final or '').strip()
+        ):
+            raise serializers.ValidationError({
+                'robokassa_enabled': (
+                    'Сначала укажите MerchantLogin, Пароль #1 и Пароль #2 '
+                    'из кабинета Robokassa вашей мастерской.'
+                )
+            })
+        return super().update(instance, validated_data)
     
     def to_internal_value(self, data):
         """Преобразование данных из multipart/form-data"""
@@ -798,12 +885,22 @@ class MasterEmployeeSerializer(serializers.ModelSerializer):
     def get_employee_info(self, obj):
         """Получить информацию о сотруднике"""
         if obj.employee:
+            rating_value = 0.0
+            try:
+                from apps.order.models import UserRating
+                rating = UserRating.objects.filter(user=obj.employee).first()
+                if rating:
+                    rating_value = float(rating.average_rating)
+            except Exception:
+                rating_value = 0.0
             return {
                 'id': obj.employee.id,
                 'full_name': obj.employee.get_full_name(),
                 'email': obj.employee.email,
                 'phone_number': obj.employee.phone_number,
-                'avatar': obj.employee.avatar.url if obj.employee.avatar else None
+                'avatar': obj.employee.avatar.url if obj.employee.avatar else None,
+                'private_id': getattr(obj.employee, 'private_id', None),
+                'average_rating': rating_value,
             }
         return None
     

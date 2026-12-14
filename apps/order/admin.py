@@ -437,6 +437,6 @@ class OrderWorkCompletionImageAdmin(admin.ModelAdmin):
 
 
 # Дополнительные настройки админки
-admin.site.site_header = "CheckAvto - Администрирование"
-admin.site.site_title = "CheckAvto Admin"
-admin.site.index_title = "Управление заказами"
+admin.site.site_header = "Админпанель CheckAvto"
+admin.site.site_title = "Админ CheckAvto"
+admin.site.index_title = "Панель управления"

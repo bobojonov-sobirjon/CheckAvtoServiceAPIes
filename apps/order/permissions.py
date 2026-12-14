@@ -14,11 +14,12 @@ class IsMaster(permissions.BasePermission):
     
     def has_permission(self, request, view):
         # Проверяем, что пользователь аутентифицирован и является мастером
-        return (
-            request.user and 
-            request.user.is_authenticated and 
-            request.user.master_profiles.exists()
-        )
+        user = request.user
+        if not user or not user.is_authenticated:
+            return False
+        if user.master_profiles.exists():
+            return True
+        return user.master_employments.exists()
 
 
 class IsOrderOwnerOrMaster(permissions.BasePermission):
@@ -29,11 +30,14 @@ class IsOrderOwnerOrMaster(permissions.BasePermission):
         if obj.user == request.user:
             return True
         
-        # Разрешаем доступ назначенному мастеру
-        master = request.user.master_profiles.first()
-        if master and obj.master == master:
+        # Владелец мастерской, на которую записан заказ.
+        if getattr(obj, "master_id", None) and obj.master.user_id == request.user.id:
             return True
-        
+
+        # Мастер, которому предложили заказ или который его принял.
+        if obj.masters.filter(id=request.user.id).exists():
+            return True
+
         return False
 
 

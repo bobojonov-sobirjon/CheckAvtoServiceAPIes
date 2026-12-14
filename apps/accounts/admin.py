@@ -2,6 +2,9 @@ from django.contrib import admin, messages
 from django.contrib.auth.admin import UserAdmin
 from django.contrib.sites.models import Site
 from django.utils import timezone
+from django import forms
+from django.db import transaction
+
 from .models import (
     CustomUser,
     MasterCustomUser,
@@ -13,10 +16,17 @@ from .models import (
     SbpPaymentIntent,
     UserDevice,
     PaymentTransaction,
+    PaymentKind,
+    PaymentStatus,
+    MasterBalanceTopUp,
+    OrderPayment,
     MasterAvailableBalance,
     MasterOrderEarningCredit,
     MasterWithdrawalRequest,
     MasterWithdrawalStatus,
+    SupportRequest,
+    AccountDeletion,
+    AppNotification,
 )
 from apps.car.models import Car
 from apps.categories.models import Category as CategoriesCategory
@@ -367,49 +377,250 @@ class FAQAdmin(admin.ModelAdmin):
 admin.site.unregister(Site)
 
 
-@admin.register(PaymentTransaction)
-class PaymentTransactionAdmin(admin.ModelAdmin):
-    """Админка для транзакций оплат (order / master top-up)."""
+class MasterBalanceTopUpForm(forms.ModelForm):
+    """Форма ручного пополнения: только нужные поля (без «Получатель» / заказа)."""
+
+    class Meta:
+        model = MasterBalanceTopUp
+        fields = ('master', 'amount', 'status', 'initiated_by')
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields['master'].required = True
+        self.fields['master'].label = 'Мастерская / мастер'
+        self.fields['master'].help_text = 'Баланс будет зачислен пользователю этой мастерской.'
+        self.fields['amount'].required = True
+        self.fields['status'].initial = PaymentStatus.PAID
+        self.fields['initiated_by'].required = False
+        self.fields['initiated_by'].help_text = 'Если пусто — текущий администратор.'
+
+    def clean_amount(self):
+        amount = self.cleaned_data.get('amount')
+        if amount is None or amount <= 0:
+            raise forms.ValidationError('Укажите сумму больше 0.')
+        return amount
+
+    def clean_master(self):
+        master = self.cleaned_data.get('master')
+        if master is None:
+            raise forms.ValidationError('Выберите мастерскую.')
+        if not getattr(master, 'user_id', None):
+            raise forms.ValidationError('У мастерской нет пользователя для зачисления.')
+        return master
+
+
+@admin.register(MasterBalanceTopUp)
+class MasterBalanceTopUpAdmin(admin.ModelAdmin):
+    """Пополнение баланса — можно создавать вручную из админки."""
+
+    form = MasterBalanceTopUpForm
+    list_display = ('id', 'master', 'beneficiary', 'amount', 'status', 'created_at')
+    list_filter = ('status', 'created_at')
+    search_fields = (
+        'id',
+        'master__user__first_name',
+        'master__user__last_name',
+        'master__user__phone_number',
+        'beneficiary__email',
+        'beneficiary__phone_number',
+    )
+    ordering = ('-created_at',)
+    autocomplete_fields = ('master', 'initiated_by')
+    readonly_fields = ('beneficiary', 'created_at', 'updated_at', 'intent_id_text')
+
+    fieldsets = (
+        ('Пополнение баланса', {
+            'fields': ('master', 'amount', 'status', 'initiated_by'),
+            'description': (
+                'Выберите мастерскую и сумму. Получатель подставится автоматически. '
+                'Статус «Оплачено» сразу зачисляет средства на баланс.'
+            ),
+        }),
+        ('Служебное', {
+            'fields': ('beneficiary', 'intent_id_text', 'created_at', 'updated_at'),
+            'classes': ('collapse',),
+        }),
+    )
 
     @admin.display(description='Intent ID')
     def intent_id_text(self, obj):
-        return str(obj.intent_id) if obj.intent_id else '-'
+        return str(obj.intent_id) if obj.intent_id else '—'
+
+    def get_queryset(self, request):
+        return (
+            super()
+            .get_queryset(request)
+            .filter(kind=PaymentKind.MASTER_TOPUP)
+            .select_related('master', 'beneficiary', 'initiated_by')
+        )
+
+    def save_model(self, request, obj, form, change):
+        old_status = None
+        if change and obj.pk:
+            old_status = (
+                PaymentTransaction.objects.filter(pk=obj.pk)
+                .values_list('status', flat=True)
+                .first()
+            )
+
+        obj.kind = PaymentKind.MASTER_TOPUP
+        if obj.master_id:
+            obj.beneficiary = obj.master.user
+        if not obj.initiated_by_id:
+            obj.initiated_by = request.user
+
+        creating = not bool(obj.pk)
+        with transaction.atomic():
+            if creating or not obj.intent_id:
+                intent = SbpPaymentIntent.objects.create(
+                    user=obj.beneficiary,
+                    amount=obj.amount,
+                    status=SbpPaymentIntent.STATUS_PENDING,
+                    bank_reference=f'admin:{request.user.pk}',
+                )
+                obj.intent = intent
+            super().save_model(request, obj, form, change)
+
+            should_credit = obj.status == PaymentStatus.PAID and (
+                creating or old_status != PaymentStatus.PAID
+            )
+            if should_credit:
+                code, _ = SbpPaymentIntent.complete_pending(
+                    obj.intent_id,
+                    bank_reference=f'admin:{request.user.pk}',
+                    expected_amount=obj.amount,
+                )
+                if code == 'ok':
+                    self.message_user(
+                        request,
+                        f'Баланс пополнен на {obj.amount} ₽.',
+                        level=messages.SUCCESS,
+                    )
+                elif code == 'already_completed':
+                    self.message_user(
+                        request,
+                        'Платёж уже был зачислен ранее.',
+                        level=messages.WARNING,
+                    )
+                else:
+                    self.message_user(
+                        request,
+                        f'Не удалось зачислить баланс (код: {code}).',
+                        level=messages.ERROR,
+                    )
+
+
+@admin.register(OrderPayment)
+class OrderPaymentAdmin(admin.ModelAdmin):
+    """Оплаты заказов — только просмотр и фильтры, без ручного добавления."""
 
     list_display = (
-        'kind',
-        'status',
+        'id',
+        'order',
         'amount',
+        'status',
         'beneficiary',
         'master',
-        'order',
         'created_at',
         'last_checked_at',
     )
-    list_filter = ('kind', 'status', 'created_at')
+    list_filter = ('status', 'created_at')
     search_fields = (
         'id',
+        'order__id',
         'alfa_order_id',
         'alfa_order_number',
-        'intent__id',
         'beneficiary__email',
+        'beneficiary__phone_number',
         'beneficiary__first_name',
         'beneficiary__last_name',
-        'initiated_by__email',
-        'initiated_by__first_name',
-        'initiated_by__last_name',
     )
     ordering = ('-created_at',)
-    readonly_fields = ('intent_id_text', 'created_at', 'updated_at', 'last_checked_at', 'gateway_last_response')
+    readonly_fields = (
+        'kind',
+        'status',
+        'amount',
+        'initiated_by',
+        'beneficiary',
+        'master',
+        'order',
+        'alfa_order_id',
+        'alfa_order_number',
+        'form_url',
+        'intent',
+        'intent_id_text',
+        'gateway_last_response',
+        'last_checked_at',
+        'created_at',
+        'updated_at',
+    )
 
     fieldsets = (
-        ('Основное', {
-            'fields': ('kind', 'status', 'amount', 'initiated_by', 'beneficiary', 'master', 'order')
+        ('Оплата заказа', {
+            'fields': ('order', 'amount', 'status', 'beneficiary', 'master', 'initiated_by'),
         }),
-        ('Alfa acquiring', {
-            'fields': ('alfa_order_id', 'alfa_order_number', 'form_url', 'intent_id_text', 'intent')
+        ('Шлюз', {
+            'fields': ('alfa_order_id', 'alfa_order_number', 'form_url', 'intent_id_text', 'intent'),
+            'classes': ('collapse',),
         }),
         ('Диагностика', {
             'fields': ('gateway_last_response', 'last_checked_at', 'created_at', 'updated_at'),
             'classes': ('collapse',),
         }),
     )
+
+    @admin.display(description='Intent ID')
+    def intent_id_text(self, obj):
+        return str(obj.intent_id) if obj.intent_id else '—'
+
+    def get_queryset(self, request):
+        return (
+            super()
+            .get_queryset(request)
+            .filter(kind=PaymentKind.ORDER)
+            .select_related('order', 'beneficiary', 'master', 'initiated_by')
+        )
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return request.user.is_staff  # просмотр формы
+
+    def has_delete_permission(self, request, obj=None):
+        return request.user.is_superuser
+
+
+@admin.register(SupportRequest)
+class SupportRequestAdmin(admin.ModelAdmin):
+    list_display = ('id', 'user', 'message_short', 'created_at')
+    search_fields = ('message', 'user__phone_number', 'user__email')
+    readonly_fields = ('user', 'message', 'created_at')
+    ordering = ('-created_at',)
+
+    @admin.display(description='Сообщение')
+    def message_short(self, obj):
+        text = obj.message or ''
+        return text[:80] + ('…' if len(text) > 80 else '')
+
+
+@admin.register(AccountDeletion)
+class AccountDeletionAdmin(admin.ModelAdmin):
+    list_display = ('id', 'user', 'reason_short', 'created_at')
+    search_fields = ('reason', 'user__phone_number', 'user__email')
+    readonly_fields = ('user', 'reason', 'created_at')
+    ordering = ('-created_at',)
+
+    @admin.display(description='Причина')
+    def reason_short(self, obj):
+        text = obj.reason or ''
+        return text[:80] + ('…' if len(text) > 80 else '')
+
+
+@admin.register(AppNotification)
+class AppNotificationAdmin(admin.ModelAdmin):
+    list_display = ('id', 'user', 'title', 'kind', 'is_read', 'created_at')
+    list_filter = ('is_read', 'kind')
+    search_fields = ('title', 'body', 'user__phone_number', 'user__email')
+    readonly_fields = ('user', 'title', 'body', 'kind', 'extra', 'created_at')
+    ordering = ('-created_at',)

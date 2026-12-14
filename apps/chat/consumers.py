@@ -10,6 +10,15 @@ from .models import ChatRoom, ChatMessage
 User = get_user_model()
 
 
+def _safe_file_size(field):
+    if not field:
+        return None
+    try:
+        return field.size
+    except Exception:
+        return None
+
+
 class ChatConsumer(AsyncWebsocketConsumer):
     """
     WebSocket consumer для real-time chat
@@ -253,6 +262,8 @@ class ChatConsumer(AsyncWebsocketConsumer):
         )
         # Обновляем время последнего обновления комнаты
         room.save()
+        from .notify import notify_chat_message
+        notify_chat_message(room, self.user, text or "")
         return message
 
     @database_sync_to_async
@@ -306,6 +317,8 @@ class ChatConsumer(AsyncWebsocketConsumer):
             'message_type': message.message_type,
             'text': message.text,
             'file': message.file.url if message.file else None,
+            'file_name': message.file.name.split('/')[-1] if message.file else None,
+            'file_size': _safe_file_size(message.file),
             'image': message.image.url if message.image else None,
             'audio': message.audio.url if message.audio else None,
             'is_read': message.is_read,

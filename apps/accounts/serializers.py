@@ -265,6 +265,19 @@ class UserDeviceSerializer(serializers.ModelSerializer):
         fields = ['id', 'user', 'device_token', 'device_type', 'is_active', 'created_at', 'updated_at']
         read_only_fields = ['id', 'user', 'created_at', 'updated_at']
 
+    def validate_device_type(self, value):
+        # App historically sent "Android"/"iOS"; DB choices are lowercase.
+        raw = str(value or UserDevice.DEVICE_ANDROID).strip().lower()
+        if raw in ('iphone', 'ipad'):
+            raw = UserDevice.DEVICE_IOS
+        if raw not in {
+            UserDevice.DEVICE_ANDROID,
+            UserDevice.DEVICE_IOS,
+            UserDevice.DEVICE_WEB,
+        }:
+            raw = UserDevice.DEVICE_ANDROID
+        return raw
+
 
 class UserDetailsSerializer(serializers.ModelSerializer):
     """Сериализатор для детальной информации о пользователе (только чтение)"""

@@ -92,10 +92,18 @@ def send_push_to_tokens(*, tokens: list[str], title: str, body: str, data: dict[
         return {"ok": True, "sent": 0, "failed": 0}
 
     # Prefer multicast API when available (firebase-admin version dependent).
+    android = messaging.AndroidConfig(
+        priority="high",
+        notification=messaging.AndroidNotification(
+            channel_id="checkauto_alerts",
+            sound="default",
+        ),
+    )
     msg = messaging.MulticastMessage(
         notification=messaging.Notification(title=title, body=body),
-        data=data or {},
+        data={k: str(v) for k, v in (data or {}).items()},
         tokens=tokens,
+        android=android,
     )
     try:
         if hasattr(messaging, "send_multicast"):
@@ -121,8 +129,9 @@ def send_push_to_tokens(*, tokens: list[str], title: str, body: str, data: dict[
         for t in tokens:
             one = messaging.Message(
                 notification=messaging.Notification(title=title, body=body),
-                data=data or {},
+                data={k: str(v) for k, v in (data or {}).items()},
                 token=t,
+                android=android,
             )
             try:
                 messaging.send(one, app=app)
@@ -146,6 +155,11 @@ def send_push_to_user(*, user, title: str, body: str, data: dict[str, str] | Non
     Send push to all active devices of a user.
     """
     from .models import UserDevice
+    try:
+        from .notifications import store_app_notification
+        store_app_notification(user=user, title=title, body=body, data=data)
+    except Exception:
+        pass
 
     qs = UserDevice.objects.filter(user=user, is_active=True).values_list('device_token', flat=True)
     _push_dbg(f"user_id={getattr(user, 'id', None)} active_devices={qs.count()} title={title!r}")

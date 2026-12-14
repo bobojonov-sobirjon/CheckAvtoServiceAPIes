@@ -19,18 +19,26 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 # See https://docs.djangoproject.com/en/5.2/howto/deployment/checklist/
 
 # SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = 'django-insecure-698=9lt4($dou4__kd&*tor4j5kp9g#g2mh8bp37v334-c$8h^'
+SECRET_KEY = os.getenv(
+    'SECRET_KEY',
+    'django-insecure-698=9lt4($dou4__kd&*tor4j5kp9g#g2mh8bp37v334-c$8h^',
+)
 
 # SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = True
+DEBUG = os.getenv('DEBUG', 'True').strip().lower() in {'1', 'true', 'yes', 'on'}
 
-ALLOWED_HOSTS = ["*"]
+ALLOWED_HOSTS = [
+    h.strip() for h in os.getenv('ALLOWED_HOSTS', '*').split(',') if h.strip()
+] or ['*']
+
+# Universal SMS code for demo/review. Empty = only real generated codes.
+SMS_DEFAULT_CODE = os.getenv('SMS_DEFAULT_CODE', '').strip()
 
 
 # Application definition
 
 LOCAL_APPS = [
-    'apps.accounts',
+    'apps.accounts.apps.AccountsConfig',
     'apps.car',
     'apps.master',
     'apps.order',
@@ -59,51 +67,61 @@ INSTALLED_APPS = [
 
 # Jazzmin UI настройки
 JAZZMIN_SETTINGS = {
-    "site_title": "CheckAvto Admin",
-    "site_header": "CheckAvto",
-    "site_brand": "CheckAvto",
-    "welcome_sign": "Панель администрирования",
+    "site_title": "Админ CheckAvto",
+    "site_header": "Админ CheckAvto",
+    "site_brand": "Admin CheckAvto",
+    "welcome_sign": "Добро пожаловать в панель управления",
     "copyright": "CheckAvto",
-    "search_model": "accounts.CustomUser",
-    # Sidebar: user avatar panel off
+    "search_model": ["accounts.CustomUser", "accounts.CarOwner", "accounts.Owner"],
+    "language_chooser": False,
     "show_sidebar_user_panel": False,
     "show_sidebar": True,
-    # Make app sections collapsible (collapsed by default)
     "navigation_expanded": False,
-    # Sidebar order (apps)
     "order_with_respect_to": [
         "accounts",
+        "payments",
         "categories",
-        "car",
         "master",
         "order",
         "chat",
         "auth",
     ],
     "hide_models": [
-        # related models are managed inline
         "order.OrderService",
         "order.Review",
         "chat.ChatMessage",
         "accounts.UserBalance",
         "accounts.SbpPaymentIntent",
+        "accounts.PaymentTransaction",
+        "accounts.CustomUser",
+        "categories.Category",
         "car.Car",
     ],
     "icons": {
-        "accounts": "fas fa-user",
+        "accounts": "fas fa-users",
         "accounts.CustomUser": "fas fa-user",
         "accounts.MasterCustomUser": "fas fa-user-tie",
         "accounts.CarOwner": "fas fa-id-card",
         "accounts.Owner": "fas fa-user-shield",
         "accounts.FAQ": "fas fa-question-circle",
-        "accounts.PaymentTransaction": "fas fa-money-check-alt",
+        "accounts.MasterBalanceTopUp": "fas fa-wallet",
+        "accounts.OrderPayment": "fas fa-receipt",
+        "accounts.MasterAvailableBalance": "fas fa-coins",
+        "accounts.MasterOrderEarningCredit": "fas fa-hand-holding-usd",
+        "accounts.MasterWithdrawalRequest": "fas fa-money-check",
+        "accounts.SupportRequest": "fas fa-headset",
+        "accounts.AccountDeletion": "fas fa-user-slash",
+        "payments": "fas fa-money-bill-wave",
         "categories": "fas fa-layer-group",
-        "categories.Category": "fas fa-layer-group",
+        "categories.OrderCategory": "fas fa-clipboard-list",
+        "categories.MasterCategory": "fas fa-user-cog",
+        "categories.CarCategory": "fas fa-car",
         "car": "fas fa-car",
         "car.Car": "fas fa-car",
         "master": "fas fa-tools",
         "master.Master": "fas fa-tools",
         "master.MasterService": "fas fa-list",
+        "master.MasterServiceItems": "fas fa-tags",
         "master.MasterEmployee": "fas fa-users",
         "order": "fas fa-clipboard-list",
         "order.ScheduledOrder": "fas fa-calendar-check",
@@ -126,6 +144,7 @@ LOCAL_MIDDLEWARE = [
 MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
+    'django.middleware.locale.LocaleMiddleware',
     'corsheaders.middleware.CorsMiddleware',
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
@@ -221,9 +240,15 @@ AUTH_PASSWORD_VALIDATORS = [
 
 LANGUAGE_CODE = 'ru'
 
+LANGUAGES = [
+    ('ru', 'Русский'),
+]
+
 TIME_ZONE = 'Europe/Moscow'
 
 USE_I18N = True
+
+USE_L10N = True
 
 USE_TZ = True
 
@@ -337,6 +362,12 @@ CSRF_TRUSTED_ORIGINS = [
     "http://31.128.43.149",
     "https://31.128.43.149:6060",
     "https://31.128.43.149",
+    "https://admin.checkauto1986.ru",
+    "http://admin.checkauto1986.ru",
+    "https://checkauto1986.ru",
+    "http://checkauto1986.ru",
+    "https://www.checkauto1986.ru",
+    "http://www.checkauto1986.ru",
 ]
 
 CORS_ALLOWED_ORIGINS = [
@@ -347,6 +378,12 @@ CORS_ALLOWED_ORIGINS = [
     "http://31.128.43.149",
     "https://31.128.43.149:6060",
     "https://31.128.43.149",
+    "https://admin.checkauto1986.ru",
+    "http://admin.checkauto1986.ru",
+    "https://checkauto1986.ru",
+    "http://checkauto1986.ru",
+    "https://www.checkauto1986.ru",
+    "http://www.checkauto1986.ru",
 ]
 
 CORS_ALLOW_ALL_ORIGINS = True
@@ -378,19 +415,21 @@ CORS_ALLOW_METHODS = [
     'PUT',
 ]
 
-# CSRF Settings for production
-CSRF_COOKIE_SECURE = False  # Set True if using HTTPS
+# CSRF / Session — HTTPS production (admin.checkauto1986.ru)
+CSRF_COOKIE_SECURE = True
 CSRF_COOKIE_HTTPONLY = False
 CSRF_COOKIE_SAMESITE = 'Lax'
 CSRF_USE_SESSIONS = False
 CSRF_COOKIE_NAME = 'csrftoken'
 
-# Session Settings
-SESSION_COOKIE_SECURE = False  # Set True if using HTTPS
+SESSION_COOKIE_SECURE = True
 SESSION_COOKIE_SAMESITE = 'Lax'
 SESSION_COOKIE_HTTPONLY = True
 
-# Security Settings for development/production
+# Nginx → Django HTTPS
+SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+USE_X_FORWARDED_HOST = True
+
 SECURE_CROSS_ORIGIN_OPENER_POLICY = None
 
 AUTHENTICATION_BACKENDS = (
@@ -416,6 +455,25 @@ DEFAULT_FROM_EMAIL = 'sobirbobojonov2000@gmail.com'
 SMSC_LOGIN = 'Check8Auto'  # SMSC.ru login
 SMSC_PASSWORD = '8Check8Auto8'  # SMSC.ru parol
 SMSC_API_URL = 'https://smsc.ru/sys/send.php'
+
+# Demo payments until merchant cabinets are live. Set PAYMENTS_FAKE=0 to restore real gateways.
+PAYMENTS_FAKE = os.getenv('PAYMENTS_FAKE', '1').strip().lower() in {'1', 'true', 'yes', 'on'}
+
+# Robokassa (оплата заказа вместо Alfa form_url)
+ROBOKASSA_MERCHANT_LOGIN = os.getenv('ROBOKASSA_MERCHANT_LOGIN', '').strip()
+ROBOKASSA_PASSWORD1 = os.getenv('ROBOKASSA_PASSWORD1', '').strip()
+ROBOKASSA_PASSWORD2 = os.getenv('ROBOKASSA_PASSWORD2', '').strip()
+ROBOKASSA_IS_TEST = os.getenv('ROBOKASSA_IS_TEST', '0').strip().lower() in {'1', 'true', 'yes', 'on'}
+# Must match Robokassa cabinet: md5 | sha1 | sha256 | sha512 (error 29 = wrong hash/password)
+ROBOKASSA_HASH_ALG = os.getenv('ROBOKASSA_HASH_ALG', 'md5').strip().lower()
+ROBOKASSA_SUCCESS_URL = os.getenv(
+    'ROBOKASSA_SUCCESS_URL',
+    'https://admin.checkauto1986.ru/pay/success',
+).strip()
+ROBOKASSA_FAIL_URL = os.getenv(
+    'ROBOKASSA_FAIL_URL',
+    'https://admin.checkauto1986.ru/pay/fail',
+).strip()
 
 # Альфа-Банк REST (шаблоны СБП QR: templates/*.do)
 ALFA_PAYMENT_REST_BASE = os.getenv('ALFA_PAYMENT_REST_BASE', '').strip()

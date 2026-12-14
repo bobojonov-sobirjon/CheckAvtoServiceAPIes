@@ -1,0 +1,190 @@
+CHECK AUTO — loyiha qanday ishlaydi
+Yozilgan sana: 9 dekabr 2026
+
+Bu matn odam tushunadigan tilda. Kod yo‘q. Ilova rus tilida, tushuntirish o‘zbekcha.
+
+
+1. Loyiha nima
+
+Check Auto (Чек-Авто) — Moskva atrofida mashina egasi ustaxona yoki shoshilinch yordam topsin, usta esa buyurtma olsin, deb qilingan ilova.
+
+Ikki qism bor:
+- Telefon ilovasi (Flutter). Yangi APK shu koddan yig‘ilgan va jonli serverga qaraydi: https://admin.checkauto1986.ru/api/
+- Server (Django). Buyurtma, usta, mashina, hamyon, to‘lov, chat shu yerda saqlanadi.
+
+Ilovadagi deyarli har bir tugma serverga so‘rov yuboradi. Telefon o‘zi ma’lumot o‘ylab topmaydi.
+
+
+2. Boshidan oxirigacha qanday ochiladi
+
+Ilova ochilganda splash (logo) chiqadi. Agar odam avval kirgan bo‘lsa, token bor. Serverdan profil olinadi va oxirgi tanlangan rol bo‘yicha sahifa ochiladi.
+
+Agar kirilmagan bo‘lsa, login ochiladi.
+
+Login:
+1. Rol tanlanadi. Uchta rol bor (pastda alohida).
+2. Telefon yoziladi. Server formati 7 dan keyin 10 ta raqam.
+3. SMS kod keladi. Hozir testda kod 1111.
+4. Kod to‘g‘ri bo‘lsa, ism serverda tasodifiy qo‘yilgan bo‘lsa (User_RU kabi), avval haqiqiy ism-familiya so‘raladi.
+5. Keyin rolga qarab asosiy sahifa ochiladi.
+
+Google, Yandex, Mail va VK tugmalari ekranda bor, lekin ular hozir ishlamaydi. Kalitlar berilmagan. Tugma bosilsa «tez orada» degan xabar chiqadi. Ishlaydigan kirish — telefon va 1111.
+
+
+3. Uchta rol
+
+Figma rasmlarida ikkita yorliq ko‘rinadi, lekin xodim qidirish qadami tufayli uchta rol qilingan. Buni o‘zgartirmaymiz.
+
+Avtovladelets (Автовладелец, serverdagi nomi Driver)
+Mashina egasi. Usta qidiradi, SOS chaqiradi, buyurtma beradi, mashinalarini saqlaydi. Do‘kon ocholmaydi.
+
+Master (Мастер)
+Oddiy usta. Do‘konga xodim sifatida qo‘shiladi. Buyurtma oladi, xaritada boradi, mijozni baholaydi. O‘zi yangi ustaxona ocholmaydi. Profilida «Мои мастерские» va «Продвижение» chiqmaydi.
+
+Vladelets servisa (Владелец сервиса, serverdagi nomi Owner)
+Ham usta, ham do‘kon egasi. Ustaxona ochadi, narx yozadi, xodimni shaxsiy ID bilan qo‘shadi, ustaxonani reklamaga ko‘taradi. Xohlasa «Войти как автовладелец» bilan mashina egasi ekraniga o‘tadi. Usta va egasi rollari o‘chmaydi, faqat ekran almashadi. Ilovani yopib ochsa ham oxirgi tanlagan ekranda qoladi.
+
+Xodimni qo‘shish: egasi 6 xonali shaxsiy ID yozadi. Bu oddiy user raqami emas. Server shu ID bo‘yicha odamni topadi, topilsa ustaxonaga biriktiriladi.
+
+
+4. AVTOVLADELETS
+
+Pastki menyu: Bosh sahifa, Xarita, SOS (o‘rtadagi katta tugma), Chatlar, Profil.
+
+4.1 Bosh sahifa
+Shahardagi ustaxonalar chiqadi. Qidiruv yozilsa ro‘yxat shu yerda filtrlanadi. Qidiruv yuborilsa yoki xizmat kartasi bosilsa, natijalar sahifasi ochiladi. Filtr tugmasi tuman, xizmat, reyting, kechayu kunduz ishlash kabi tanlovlarni ochadi. Bu tanlovlar serverdagi filter-choices va by-user so‘rovlariga ulangan. Reklamaga ko‘tarilgan ustaxonalar ro‘yxatda yuqoriroq turadi.
+
+4.2 Natijalar sahifasi
+Tanlangan xizmat yoki qidiruv bo‘yicha ustaxonalar. Kartani bosish — ustaxona sahifasi.
+
+4.3 Ustaxona sahifasi
+Nomi, manzil, ish vaqti, xizmatlar va narxlar, xodimlar, sharhlar. Shu yerdan buyurtma berish mumkin.
+
+4.4 Ochiq usta profili
+Bitta ustaning reytingi va sharhlari. Mijoz ko‘radi.
+
+4.5 Xarita
+Yandex xarita. Atrofdagi ustalar nuqta bo‘lib turadi. Nuqtani bosib usta tanlanadi, yo‘l chiziladi.
+
+4.6 SOS
+Shoshilinch muammo. Avval xizmat turi, keyin muammo (masalan, dvigatel o‘chdi). Xaritada yaqin ustalar. So‘rov yuboriladi, usta qabul qilsa holat varaqasi yangilanadi.
+
+4.7 Buyurtma holati
+Qayerda ekanini, qabul qilinganini, yo‘lda ekanini, tugaganini ko‘rsatadi. Tugagach ustani baholash sahifasi ochiladi.
+
+4.8 Ustaning bahosi
+Yulduz va izoh. Serverga sharh sifatida yoziladi.
+
+4.9 Chatlar va xona
+Buyurtma bo‘yicha yozishmalar. O‘qilmagan soni pastki menyuda ko‘rinadi.
+
+4.10 Profil
+Ism, telefon. Bo‘limlar:
+- Мой гараж — mashinalar. Qo‘shish va tahrirlash alohida sahifa. Marka, model, raqam.
+- Кошелёк — garov balansi. To‘ldirish Robokassa orqali. Tarix alohida.
+- История заявок — berilgan buyurtmalar.
+- Уведомления — yoqilsa telefon ruxsati so‘raladi va serverda ham saqlanadi.
+- FAQ — savol-javob.
+- Поддержка — xabar yoziladi va serverga ketadi. Admin ko‘radi.
+- Выйти — chiqish.
+- Удалить аккаунт — sabab tanlanadi, server akkauntni o‘chiradi (qayta kira olmaydi), keyin ilovadan chiqiladi.
+
+Birinchi marta mashinasi bo‘lmasa, login dan keyin «transportni ko‘rsating» sahifasi ochiladi. Tur tanlanadi, keyin qisqa xulosa.
+
+
+5. MASTER (oddiy usta)
+
+Pastki menyu: shoshilinch buyurtmalar, xarita, profil. Do‘kon yaratish yo‘q.
+
+5.1 Shoshilinch buyurtmalar
+Yangi va jarayondagi chaqiruvlar. Qabul qilish, rad etish, holatni yangilash. Yo‘lga chiqsa haydovchi marshruti ochiladi.
+
+5.2 Xarita
+Qabul qilingan buyurtma nuqtasi va yo‘l.
+
+5.3 Buyurtma varaqasi
+Mijoz, mashina, muammo, manzil. Holat tugmalari. Tugagach mijozni baholash.
+
+5.4 Mijozni baholash
+Usta mijozga sharh qoldiradi.
+
+5.5 Hisob-faktura
+Ish narxi. To‘lovni qayta yuborish shu yerdan.
+
+5.6 Profil
+- Заказы — buyurtmalar ro‘yxati.
+- Отзывы — olgan sharhlari.
+- Пополнить баланс — hamyonni to‘ldirish.
+- Кошелёк — qancha pul bor.
+- Мой заработок — topgan puli.
+- Уведомления — serverda saqlanadi.
+- FAQ va Поддержка — mashina egasidagi bilan bir xil, xabar serverga ketadi.
+- Войти как автовладелец — faqat shu odamda Driver roli bo‘lsa yoki server qo‘shsa, mashina egasi ekraniga o‘tadi. Oddiy usta o‘zi do‘kon egasiga aylanmaydi.
+- Chiqish va akkauntni o‘chirish.
+
+Usta o‘z profilini tahrirlashi ham bor (ism, telefon, rasm).
+
+
+6. VLADELETS SERVISA (do‘kon egasi)
+
+Master ekranidagi hamma narsa bor, qo‘shimcha:
+
+6.1 Birinchi kirish
+Agar hali ustaxonasi bo‘lmasa, eski sozlash sahifasi ochiladi. Ustaxonasi bor bo‘lsa darhol master bosh sahifasi.
+
+6.2 Мои мастерские
+Faqat egada ko‘rinadi. Ro‘yxat, qo‘shish, bitta ustaxonaning ichi. Qo‘shish 5 qadamli forma:
+
+1. Umumiy: nom, shahar, manzil, telefon, xaritadan nuqta.
+2. Ish vaqti: dan-gacha, dam olish kuni yo‘qmi.
+3. Tavsif va rasm.
+4. Xizmat turi va narxlar. Kamida 3 ta xizmat. Har biriga tur biriktiriladi, aks holda server qabul qilmaydi.
+5. Xodimlar. «Поиск мастеров»: shaxsiy ID yoziladi, server topadi, ism chiqadi. Forma yuborilgach xodim ustaxonaga biriktiriladi.
+
+Pastki «Создать» tugmasi telefonning o‘z menyusi tagida qolib ketmasligi uchun pastki joy qayta hisoblanadi.
+
+Muvaffaqiyat sahifasi: ustaxona yaratildi.
+
+6.3 Продвижение
+Faqat egada. O‘z ustaxonalaridan birini tanlaydi. 7 kunga ro‘yxatda yuqoriga ko‘tarish 990 rubl, hamyondan yechiladi. Pul yetmasa hamyonni to‘ldirish ochiladi.
+
+6.4 Avtovladelets sifatida kirish
+Serverga Driver roli qo‘shiladi (Owner va Master o‘chmaydi), ekran mashina egasi menyusiga o‘tadi.
+
+
+7. Pul
+
+Hamyon — foydalanuvchi balansi. To‘ldirish va buyurtma to‘lovi serverdagi Robokassa orqali. Kartochka, SBP yoki QR alohida ikkinchi to‘lov tizimi emas: ochiladigan to‘lov sahifasi shu Robokassa oqimiga boradi. Muvaffaqiyat va xato sahifalari saytda: admin.checkauto1986.ru/pay/success va /pay/fail.
+
+Reklama ham shu hamyondan 990 rubl yechadi.
+
+
+8. Shu safar yangi ulangan narsalar
+
+Frontend dasturchi sahifalarni chizib gitga qo‘ygan edi. Ularning ko‘pi (qidiruv, filtr, xarita, SOS, chat, hamyon, buyurtma) allaqachon serverga ulangan edi. Bo‘sh qolganlari ulandi:
+
+- Ustaxona yaratishda xizmatga tur qo‘shiladi va kamida 3 ta narx tekshiriladi.
+- Xodim endi qo‘lda ism yozib qo‘yilmaydi. ID bo‘yicha qidiriladi va ustaxona ochilgach biriktiriladi.
+- Akkaunt o‘chirish sabab bilan serverga ketadi.
+- Qo‘llab-quvvatlash xabari ikkala profildan serverga ketadi.
+- «Avtovladelets sifatida kirish» rolni almashtiradi.
+- Reklama 990 rubl / 7 kun, pul yetmasa hamyon ochiladi. Oddiy ustada bu menyu yo‘q.
+- Bildirishnoma kaliti serverda saqlanadi.
+- Ilova pastki tizim tugmalari ortida qolmasligi uchun joy qo‘yildi.
+
+
+9. Hali to‘liq ishlamaydigan joy
+
+Ijtimoiy tarmoq orqali kirish (Google, Yandex, Mail, VK). Tugma bor, kalit yo‘q. Telefon + 1111 ishlaydi.
+
+Haqiqiy pul bilan Robokassa buyurtmasini oxirigacha qo‘lda to‘lab ko‘rilmagan. Yo‘l ulangan, lekin jonli to‘lovni kassada bir marta tekshirish kerak.
+
+
+10. Sinab ko‘rish
+
+Agar serverda demo ma’lumot qolgan bo‘lsa:
+- Do‘kon egalari: +7 900 222 22 01 dan 05 gacha, rol «Владелец сервиса», kod 1111. 01 — Алексей, Силавто Сервис.
+- Mashina egalari: +7 900 111 11 01 dan 03 gacha, rol «Автовладелец», kod 1111.
+- Oddiy usta shu besh raqam emas. Master rolida alohida telefon.
+
+APK: ish stolida CheckAuto.apk. Eski APK o‘rniga yangisi qo‘yiladi. O‘rnatishdan oldin telefondagi eski ilovani o‘chirish shart emas, lekin yangisi shu paketning ustidan yoziladi.

@@ -6,6 +6,7 @@ from zoneinfo import ZoneInfo
 from django.conf import settings
 from django.db import transaction
 from django.db.models import Q
+from django.http import HttpResponse
 from django.utils import timezone
 from rest_framework.views import APIView
 from rest_framework.permissions import AllowAny, IsAuthenticated
@@ -38,9 +39,16 @@ from .models import PaymentTransaction, PaymentKind, PaymentStatus
 from .models import UserDevice
 from .models import MasterAvailableBalance, MasterWithdrawalRequest, MasterWithdrawalStatus
 from apps.order.permissions import IsMaster
-from .sbp_qr import pay_url_to_qr_png_base64
 from .alfa_orders import post_order_status_extended, is_paid_status
-from .alfa_orders import register_order
+from .robokassa import (
+    BALANCE_INV_OFFSET,
+    TOPUP_INV_OFFSET,
+    RobokassaConfigError,
+    build_payment_url,
+    format_out_sum,
+    signature_matches,
+    sign_result,
+)
 from .alfa_sbp_templates import (
     post_template_json,
     alfa_sbp_templates_configured,
@@ -220,6 +228,15 @@ class CheckSMSCodeView(APIView):
             # Сериализация данных пользователя
             user_serializer = UserSerializer(result['user'], context={'request': request})
             
+            bonus = None
+            try:
+                from .fake_payments import grant_welcome_bonus_if_needed
+                bonus = grant_welcome_bonus_if_needed(result['user'])
+            except Exception:
+                import logging
+                logging.getLogger(__name__).exception('welcome bonus on login failed')
+                bonus = None
+
             response_data = {
                 'success': True,
                 'message': result['message'],
@@ -227,6 +244,12 @@ class CheckSMSCodeView(APIView):
                 'user_created': result.get('user_created', False),
                 'tokens': result['tokens']
             }
+            if bonus:
+                response_data['welcome_bonus'] = bonus
+                # Refresh serialized balance after bonus credit.
+                response_data['user'] = UserSerializer(
+                    result['user'], context={'request': request}
+                ).data
             
             return Response(response_data, status=result['status_code'])
         else:
@@ -262,7 +285,19 @@ class UserDeviceListCreateView(APIView):
     )
     def post(self, request):
         from .serializers import UserDeviceSerializer
-        serializer = UserDeviceSerializer(data=request.data, context={'request': request})
+        data = request.data.copy() if hasattr(request.data, 'copy') else dict(request.data)
+        # App historically sent "Android"/"iOS"; DB choices are lowercase.
+        raw_type = str(data.get('device_type') or UserDevice.DEVICE_ANDROID).strip().lower()
+        if raw_type in ('iphone', 'ipad'):
+            raw_type = UserDevice.DEVICE_IOS
+        if raw_type not in {
+            UserDevice.DEVICE_ANDROID,
+            UserDevice.DEVICE_IOS,
+            UserDevice.DEVICE_WEB,
+        }:
+            raw_type = UserDevice.DEVICE_ANDROID
+        data['device_type'] = raw_type
+        serializer = UserDeviceSerializer(data=data, context={'request': request})
         if not serializer.is_valid():
             return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
         obj = UserDevice.objects.update_or_create(
@@ -406,6 +441,12 @@ class UserDetailsView(APIView):
     def get(self, request):
         """Получение информации о текущем пользователе"""
         user = request.user
+        try:
+            from .fake_payments import grant_welcome_bonus_if_needed
+            grant_welcome_bonus_if_needed(user)
+        except Exception:
+            import logging
+            logging.getLogger(__name__).exception('welcome bonus on profile failed')
         serializer = UserDetailsSerializer(user, context={'request': request})
         return Response({
             'success': True,
@@ -685,17 +726,17 @@ GET /api/auth/user/10/
 
 class SbpBalanceQrView(APIView):
     """
-    POST: тело `{ "price": "1000.00" }` — ответ с ссылкой СБП и PNG QR (base64).
-    Ссылка статическая («любая сумма»); сумму пользователь вводит в банке = price.
+    POST: тело `{ "price": "1000.00" }` — пополнение кошелька через Robokassa.
+    Ответ: form_url / pay_url (одна и та же ссылка) + intent_id для polling.
     """
 
     permission_classes = [IsAuthenticated]
 
     @extend_schema(
-        summary='QR СБП для пополнения баланса',
+        summary='Пополнение баланса (Robokassa)',
         description=(
-            'Минимум 1000 ₽. Создаётся `intent_id` — по нему смотрите статус (GET .../sbp-intent/{id}/) '
-            'и подтверждайте оплату webhook POST .../sbp-webhook/ (секрет в .env) или в админке.'
+            'Минимум 1000 ₽. Создаётся Robokassa form_url. '
+            'После оплаты Result URL зачисляет UserBalance; статус: GET .../sbp-intent/{id}/.'
         ),
         request=SbpBalanceQrSerializer,
         tags=['Payments'],
@@ -706,7 +747,7 @@ class SbpBalanceQrView(APIView):
                     'success': {'type': 'boolean'},
                     'price': {'type': 'string'},
                     'pay_url': {'type': 'string'},
-                    'qr_image_base64': {'type': 'string'},
+                    'form_url': {'type': 'string'},
                     'intent_id': {'type': 'string', 'format': 'uuid'},
                     'note': {'type': 'string'},
                 },
@@ -716,13 +757,6 @@ class SbpBalanceQrView(APIView):
         },
     )
     def post(self, request):
-        pay_url = getattr(settings, 'SBP_QR_PAY_URL', '').strip()
-        if not pay_url:
-            return Response(
-                {'success': False, 'error': 'SBP_QR_PAY_URL не задан (settings / .env).'},
-                status=status.HTTP_503_SERVICE_UNAVAILABLE,
-            )
-
         ser = SbpBalanceQrSerializer(data=request.data)
         if not ser.is_valid():
             return Response({'success': False, 'errors': ser.errors}, status=status.HTTP_400_BAD_REQUEST)
@@ -733,19 +767,60 @@ class SbpBalanceQrView(APIView):
             amount=price,
             status=SbpPaymentIntent.STATUS_PENDING,
         )
-        qr_b64 = pay_url_to_qr_png_base64(pay_url)
+        tx = PaymentTransaction.objects.create(
+            kind=PaymentKind.BALANCE_TOPUP,
+            status=PaymentStatus.PENDING,
+            initiated_by=request.user,
+            beneficiary=request.user,
+            amount=price,
+            intent=intent,
+        )
+        from .fake_payments import credit_wallet_intent, payments_are_fake
+        if payments_are_fake():
+            credit_wallet_intent(intent, bank_reference=f'fake_topup:{tx.id}')
+            bal = UserBalance.get_or_create_balance(request.user)
+            return Response(
+                {
+                    'success': True,
+                    'fake': True,
+                    'paid': True,
+                    'status': 'completed',
+                    'intent_id': str(intent.id),
+                    'price': str(price),
+                    'balance': str(bal.amount),
+                    'pay_url': '',
+                    'form_url': '',
+                    'note': 'Демо-режим: сумма сразу зачислена на баланс.',
+                },
+                status=status.HTTP_200_OK,
+            )
+        inv_id = BALANCE_INV_OFFSET + int(tx.id)
+        out_sum = format_out_sum(price)
+        try:
+            form_url = build_payment_url(
+                out_sum=out_sum,
+                inv_id=inv_id,
+                description=f'Пополнение баланса CheckAvto #{request.user.id}',
+                shp={'Shp_wallet': str(tx.id)},
+            )
+        except RobokassaConfigError as exc:
+            tx.delete()
+            intent.delete()
+            return Response({'success': False, 'error': str(exc)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+
+        tx.alfa_order_number = str(inv_id)
+        tx.form_url = form_url
+        tx.save(update_fields=['alfa_order_number', 'form_url', 'updated_at'])
 
         return Response(
             {
                 'success': True,
                 'intent_id': str(intent.id),
                 'price': str(price),
-                'pay_url': pay_url,
-                'qr_image_base64': qr_b64,
-                'note': (
-                    'QR — постоянная ссылка СБП («любая сумма»): в банке укажите сумму = price. '
-                    'Оплату подтверждает банк (webhook) или админ; статус: GET .../sbp-intent/{intent_id}/.'
-                ),
+                'pay_url': form_url,
+                'form_url': form_url,
+                'alfa_order_number': str(inv_id),
+                'note': 'Оплата через Robokassa. Откройте form_url / pay_url.',
             },
             status=status.HTTP_200_OK,
         )
@@ -805,6 +880,292 @@ def _sbp_webhook_secret(request) -> str:
     if auth.startswith('Bearer '):
         return auth[7:].strip()
     return ''
+
+
+class OwnerRobokassaView(APIView):
+    """
+    Одна Robokassa на владельца магазина (все его мастерские).
+    GET — статус без секретов; PATCH — сохранить MerchantLogin / пароли.
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    def _owner_or_403(self, request):
+        if not request.user.groups.filter(name='Owner').exists():
+            return Response(
+                {'error': 'Только владелец магазина (Owner) может подключать Robokassa'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        return None
+
+    def _payload(self, user):
+        login = (user.robokassa_merchant_login or '').strip()
+        if not login:
+            masked = ''
+        elif len(login) <= 4:
+            masked = '*' * len(login)
+        else:
+            masked = login[:2] + '*' * (len(login) - 4) + login[-2:]
+        from .fake_payments import payments_are_fake
+        fake = payments_are_fake()
+        return {
+            'payments_fake': fake,
+            'robokassa_enabled': True if fake else bool(user.robokassa_enabled),
+            'robokassa_connected': True if fake else bool(user.has_robokassa_credentials()),
+            'robokassa_merchant_login_masked': masked or ('demo' if fake else ''),
+            'robokassa_is_test': bool(user.robokassa_is_test),
+            'robokassa_hash_alg': (user.robokassa_hash_alg or 'md5'),
+            'result_url': 'https://admin.checkauto1986.ru/api/auth/balance/robokassa/result/',
+            'note': (
+                'Демо-режим: онлайн-оплата пока учебная. Кассу подключите позже.'
+                if fake
+                else (
+                    'Деньги с оплаты заказов клиентами идут на ваш магазин Robokassa. '
+                    'Пополнение баланса мастеров — отдельно, на CheckAuto.'
+                )
+            ),
+        }
+
+    def get(self, request):
+        denied = self._owner_or_403(request)
+        if denied:
+            return denied
+        return Response(self._payload(request.user), status=status.HTTP_200_OK)
+
+    def patch(self, request):
+        denied = self._owner_or_403(request)
+        if denied:
+            return denied
+        user = request.user
+        data = request.data if hasattr(request, 'data') else {}
+
+        login = data.get('robokassa_merchant_login', None)
+        if login is not None and str(login).strip():
+            user.robokassa_merchant_login = str(login).strip()
+
+        p1 = data.get('robokassa_password1', None)
+        if p1 is not None and str(p1).strip():
+            user.robokassa_password1 = str(p1).strip()
+
+        p2 = data.get('robokassa_password2', None)
+        if p2 is not None and str(p2).strip():
+            user.robokassa_password2 = str(p2).strip()
+
+        if 'robokassa_is_test' in data:
+            user.robokassa_is_test = bool(data.get('robokassa_is_test'))
+        if 'robokassa_hash_alg' in data and data.get('robokassa_hash_alg'):
+            user.robokassa_hash_alg = str(data.get('robokassa_hash_alg')).strip().lower()
+
+        enabled = data.get('robokassa_enabled', None)
+        if enabled is not None:
+            enabled = bool(enabled)
+            from .fake_payments import payments_are_fake
+            if enabled and not payments_are_fake() and not (
+                (user.robokassa_merchant_login or '').strip()
+                and (user.robokassa_password1 or '').strip()
+                and (user.robokassa_password2 or '').strip()
+            ):
+                return Response(
+                    {
+                        'error': (
+                            'Сначала укажите MerchantLogin, Пароль #1 и Пароль #2 '
+                            'из кабинета Robokassa.'
+                        )
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            user.robokassa_enabled = enabled
+
+        user.save()
+        # Mirror enabled flag onto owner's workshops for old clients reading master.robokassa_enabled
+        try:
+            from apps.master.models import Master
+            Master.objects.filter(user=user).update(robokassa_enabled=user.robokassa_enabled)
+        except Exception:
+            pass
+
+        return Response(
+            {
+                'success': True,
+                'message': 'Robokassa владельца сохранена',
+                **self._payload(user),
+            },
+            status=status.HTTP_200_OK,
+        )
+
+    def delete(self, request):
+        """Отключить и удалить Robokassa владельца."""
+        denied = self._owner_or_403(request)
+        if denied:
+            return denied
+        user = request.user
+        user.robokassa_enabled = False
+        user.robokassa_merchant_login = ''
+        user.robokassa_password1 = ''
+        user.robokassa_password2 = ''
+        user.robokassa_is_test = False
+        user.robokassa_hash_alg = 'md5'
+        user.save(update_fields=[
+            'robokassa_enabled',
+            'robokassa_merchant_login',
+            'robokassa_password1',
+            'robokassa_password2',
+            'robokassa_is_test',
+            'robokassa_hash_alg',
+        ])
+        try:
+            from apps.master.models import Master
+            Master.objects.filter(user=user).update(robokassa_enabled=False)
+        except Exception:
+            pass
+        return Response(
+            {
+                'success': True,
+                'message': 'Robokassa отключена и удалена',
+                **self._payload(user),
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class RobokassaResultView(APIView):
+    """
+    Robokassa Result URL. Javob aynan OK{InvId} bo'lishi kerak.
+    Imzo Password #2 bilan tekshiriladi.
+    """
+
+    permission_classes = [AllowAny]
+    authentication_classes = []
+
+    def get(self, request):
+        return self._handle(request)
+
+    def post(self, request):
+        return self._handle(request)
+
+    def _handle(self, request):
+        params = {}
+        params.update(request.GET)
+        params.update(request.POST)
+        out_sum = (params.get("OutSum") or "").strip()
+        inv_id = (params.get("InvId") or "").strip()
+        signature = (params.get("SignatureValue") or "").strip()
+        shp = {key: params.get(key) for key in params if str(key).startswith("Shp_")}
+
+        if not out_sum or not inv_id or not signature:
+            return HttpResponse("bad request", status=400, content_type="text/plain")
+
+        # Order payments are signed with the workshop's Password#2; wallet/topup — platform.
+        merchant = None
+        order_for_sign = None
+        if shp.get("Shp_order"):
+            from django.apps import apps
+            from apps.accounts.robokassa import merchant_from_master
+
+            Order = apps.get_model("order", "Order")
+            order_for_sign = (
+                Order.objects.filter(pk=shp["Shp_order"])
+                .select_related("master", "master__user", "sbp_payment_intent")
+                .first()
+            )
+            if not order_for_sign or not order_for_sign.master_id:
+                return HttpResponse("bad invoice", status=400, content_type="text/plain")
+            try:
+                merchant = merchant_from_master(
+                    order_for_sign.master, require_enabled=False
+                )
+            except RobokassaConfigError as exc:
+                return HttpResponse(str(exc), status=503, content_type="text/plain")
+
+        try:
+            expected = sign_result(out_sum, inv_id, shp, merchant=merchant)
+        except RobokassaConfigError as exc:
+            return HttpResponse(str(exc), status=503, content_type="text/plain")
+
+        if not signature_matches(expected, signature):
+            return HttpResponse("bad sign", status=400, content_type="text/plain")
+
+        try:
+            paid_amount = Decimal(out_sum.replace(",", ".")).quantize(Decimal("0.01"))
+        except Exception:
+            return HttpResponse("bad sum", status=400, content_type="text/plain")
+
+        if shp.get("Shp_wallet"):
+            return self._confirm_wallet(shp["Shp_wallet"], inv_id, paid_amount)
+        if shp.get("Shp_topup"):
+            return self._confirm_topup(shp["Shp_topup"], inv_id, paid_amount)
+        if shp.get("Shp_order"):
+            return self._confirm_order(
+                shp["Shp_order"], inv_id, paid_amount, order=order_for_sign
+            )
+        return HttpResponse("bad invoice", status=400, content_type="text/plain")
+
+    def _confirm_order(self, order_id, inv_id, paid_amount, order=None):
+        """Оплата заказа: деньги на Robokassa мастерской, баланс клиента не трогаем."""
+        from django.apps import apps
+
+        if order is None:
+            Order = apps.get_model("order", "Order")
+            order = (
+                Order.objects.filter(pk=order_id)
+                .select_related("sbp_payment_intent")
+                .first()
+            )
+        if not order or str(order.id) != str(inv_id):
+            return HttpResponse("bad invoice", status=400, content_type="text/plain")
+        intent = order.sbp_payment_intent
+        if not intent or intent.amount.quantize(Decimal("0.01")) != paid_amount:
+            return HttpResponse("bad sum", status=400, content_type="text/plain")
+
+        if intent.status != SbpPaymentIntent.STATUS_COMPLETED:
+            intent.status = SbpPaymentIntent.STATUS_COMPLETED
+            intent.completed_at = timezone.now()
+            intent.bank_reference = f"robokassa:{inv_id}"
+            intent.save(update_fields=["status", "completed_at", "bank_reference"])
+        PaymentTransaction.objects.filter(intent=intent, status=PaymentStatus.PENDING).update(
+            status=PaymentStatus.PAID
+        )
+        _sync_order_payment_paid(intent)
+        return HttpResponse(f"OK{inv_id}", content_type="text/plain")
+
+    def _confirm_wallet(self, tx_id, inv_id, paid_amount):
+        tx = PaymentTransaction.objects.filter(pk=tx_id, kind=PaymentKind.BALANCE_TOPUP).select_related("intent").first()
+        if not tx or str(BALANCE_INV_OFFSET + int(tx.id)) != str(inv_id):
+            return HttpResponse("bad invoice", status=400, content_type="text/plain")
+        if tx.amount.quantize(Decimal("0.01")) != paid_amount:
+            return HttpResponse("bad sum", status=400, content_type="text/plain")
+        self._complete(tx.intent, paid_amount, f"robokassa:{inv_id}")
+        return HttpResponse(f"OK{inv_id}", content_type="text/plain")
+
+    def _confirm_topup(self, tx_id, inv_id, paid_amount):
+        tx = PaymentTransaction.objects.filter(pk=tx_id, kind=PaymentKind.MASTER_TOPUP).select_related("intent").first()
+        if not tx or str(TOPUP_INV_OFFSET + int(tx.id)) != str(inv_id):
+            return HttpResponse("bad invoice", status=400, content_type="text/plain")
+        if tx.amount.quantize(Decimal("0.01")) != paid_amount:
+            return HttpResponse("bad sum", status=400, content_type="text/plain")
+        self._complete(tx.intent, paid_amount, f"robokassa:{inv_id}")
+        return HttpResponse(f"OK{inv_id}", content_type="text/plain")
+
+    def _complete(self, intent, paid_amount, reference):
+        if not intent:
+            return
+        code, obj = SbpPaymentIntent.complete_pending(
+            intent.id,
+            bank_reference=reference,
+            expected_amount=paid_amount,
+        )
+        if code == "not_pending" and obj and obj.status == SbpPaymentIntent.STATUS_EXPIRED:
+            SbpPaymentIntent.objects.filter(pk=obj.pk).update(status=SbpPaymentIntent.STATUS_PENDING)
+            code, obj = SbpPaymentIntent.complete_pending(
+                intent.id,
+                bank_reference=reference,
+                expected_amount=paid_amount,
+            )
+        if code in ("ok", "already_completed") and obj:
+            PaymentTransaction.objects.filter(intent=obj, status=PaymentStatus.PENDING).update(
+                status=PaymentStatus.PAID
+            )
+            _sync_order_payment_paid(obj)
 
 
 class SbpIntentStatusView(APIView):
@@ -1091,13 +1452,13 @@ class AlfaGetOrderStatusExtendedView(APIView):
 
 class OwnerTopUpMasterBalanceView(APIView):
     """
-    Owner: открыть оплату (Alfa dynamic formUrl) для пополнения баланса мастера.
+    Owner: открыть оплату (Robokassa form_url) для пополнения баланса мастера.
     """
 
     permission_classes = [IsAuthenticated]
 
     @extend_schema(
-        summary='Owner: пополнить баланс мастера (Alfa dynamic)',
+        summary='Owner: пополнить баланс мастера (Robokassa)',
         tags=['Owner Balance Top Up'],
         request=OwnerTopUpMasterBalanceSerializer,
         responses={200: {'type': 'object'}, 400: {'type': 'object'}, 403: {'type': 'object'}, 404: {'type': 'object'}},
@@ -1127,41 +1488,53 @@ class OwnerTopUpMasterBalanceView(APIView):
             status=SbpPaymentIntent.STATUS_PENDING,
         )
 
-        # Create Alfa dynamic order
-        from django.conf import settings as dj_settings
-        order_number = f'mtopup-{str(intent.id).replace("-", "")[:24]}'
-        gw = register_order(
-            order_number=order_number,
-            amount_kopecks=int(price * Decimal('100')),
-            description=f'Пополнение баланса мастера #{master.id}',
-            return_url=getattr(dj_settings, 'ALFA_RETURN_URL', ''),
-            fail_url=getattr(dj_settings, 'ALFA_FAIL_URL', ''),
-            session_timeout_secs=getattr(dj_settings, 'ALFA_SESSION_TIMEOUT_SECS', 900),
+        tx = PaymentTransaction.objects.create(
+            kind=PaymentKind.MASTER_TOPUP,
+            status=PaymentStatus.PENDING,
+            initiated_by=request.user,
+            beneficiary=master.user,
+            amount=price,
+            intent=intent,
+            master=master,
         )
-        if gw.get('error') or str(gw.get('errorCode', '0')) not in ('0', '00', 0):
-            return Response({'success': False, 'error': 'Alfa register.do failed', 'gateway': gw}, status=status.HTTP_502_BAD_GATEWAY)
-
-        alfa_order_id = str(gw.get('orderId') or '').strip()
-        form_url = str(gw.get('formUrl') or '').strip()
-
-        # track payment transaction
-        try:
-            PaymentTransaction.objects.update_or_create(
-                intent=intent,
-                defaults={
-                    'kind': PaymentKind.MASTER_TOPUP,
-                    'status': PaymentStatus.PENDING,
-                    'initiated_by': request.user,
-                    'beneficiary': master.user,
-                    'amount': price,
-                    'master': master,
-                    'alfa_order_id': alfa_order_id,
-                    'alfa_order_number': order_number,
-                    'form_url': form_url,
+        from .fake_payments import credit_wallet_intent, payments_are_fake
+        if payments_are_fake():
+            credit_wallet_intent(intent, bank_reference=f'fake_master_topup:{tx.id}')
+            bal = UserBalance.get_or_create_balance(master.user)
+            return Response(
+                {
+                    'success': True,
+                    'fake': True,
+                    'paid': True,
+                    'message': 'Демо-режим: баланс мастерской пополнен.',
+                    'master_id': master.id,
+                    'intent_id': str(intent.id),
+                    'amount': str(price),
+                    'balance': str(bal.amount),
+                    'alfa_order_id': '',
+                    'alfa_order_number': '',
+                    'form_url': '',
                 },
+                status=status.HTTP_200_OK,
             )
-        except Exception:
-            pass
+
+        inv_id = TOPUP_INV_OFFSET + int(tx.id)
+        out_sum = format_out_sum(price)
+        try:
+            form_url = build_payment_url(
+                out_sum=out_sum,
+                inv_id=inv_id,
+                description=f'Пополнение баланса мастера #{master.id}',
+                shp={'Shp_topup': str(tx.id)},
+            )
+        except RobokassaConfigError as exc:
+            tx.delete()
+            intent.delete()
+            return Response({'success': False, 'error': str(exc)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+
+        tx.alfa_order_number = str(inv_id)
+        tx.form_url = form_url
+        tx.save(update_fields=['alfa_order_number', 'form_url', 'updated_at'])
 
         return Response(
             {
@@ -1170,18 +1543,9 @@ class OwnerTopUpMasterBalanceView(APIView):
                 'master_id': master.id,
                 'intent_id': str(intent.id),
                 'amount': str(price),
-                'alfa_order_id': alfa_order_id,
-                'alfa_order_number': order_number,
+                'alfa_order_id': '',
+                'alfa_order_number': str(inv_id),
                 'form_url': form_url,
-                'check_payment_hint': {
-                    'endpoint': '/api/auth/balance/alfa-order-status/',
-                    'body': {
-                        'alfa_order_id': alfa_order_id,
-                        'alfa_order_number': order_number,
-                        'intent_id': str(intent.id),
-                        'amount': str(price),
-                    },
-                },
             },
             status=status.HTTP_200_OK,
         )

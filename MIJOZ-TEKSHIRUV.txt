@@ -1,0 +1,268 @@
+CHECK AUTO — mijoz tekshiruvi / проверка для клиента
+Sana: 12 dekabr 2026
+
+Kirish kodi (hozir): 1111
+Server: https://admin.checkauto1986.ru
+
+MUHIM — to‘lov haqida
+Hozir ЮKassa hali ulanmagan. Ilovadagi to‘lovlar DEMO:
+- hamyonni to‘ldirish darhol o‘tadi, bankdan pul yechilmaydi
+- buyurtmani karta bilan to‘lash «Оплатить (демо)» orqali yopiladi
+- naqd pul odatdagidek qoladi: mijoz beradi, usta «Получил наличные» bosadi
+
+Bonus
+Yangi yoki birinchi marta kirgan «Мастер» va «Владелец сервиса» hamyoniga 1 500 ₽ tushadi.
+Sabab: to‘lov ishlamagani uchun usta buyurtma qabul qila olsin
+(qabul qilish uchun kamida 1 000 ₽ kerak, har bir buyurtmadan 200 ₽ yechiladi).
+1 500 ₽ bilan bir nechta buyurtma sinab ko‘rish mumkin.
+Avtomobil egasiga (Автовладелец) bonus berilmaydi — unga qabul qilish balansi kerak emas.
+
+Haqiqiy pul keyin, ЮKassa ishga tushgach ulanadi.
+
+
+============================================================
+1. АВТОВЛАДЕЛЕЦ (mashina egasi)
+============================================================
+
+Русский — что проверить полностью:
+
+Вход
+- Выбрать роль «Автовладелец», ввести телефон, код 1111.
+- Если имя ещё «User_…» — указать настоящее имя и фамилию.
+- Если машины нет — пройти выбор транспорта.
+
+Главная
+- Список мастерских, поиск, карточка услуги.
+- Фильтр: район, услуга, рейтинг, круглосуточно.
+- Открыть мастерскую: название, адрес, часы, услуги и цены, сотрудники, отзывы.
+- Создать заказ по записи (дата/время, машина, описание).
+
+Карта
+- Точки мастерских, выбор мастера, маршрут.
+
+SOS
+- Выбрать тип, что случилось, отправить вызов.
+- Дождаться принятия мастером.
+
+Заказ
+- Статусы: принят → выехал → на месте → в работе → завершён.
+- PIN завершения виден клиенту.
+- Чат с мастером.
+
+Оплата (демо)
+- После работы открыть счёт.
+- Карта: «Оплатить (демо)» — статус «Оплачено», деньги не списываются.
+- Наличные: передать мастеру, дождаться подтверждения мастера.
+- Оценить мастера после оплаты.
+
+Профиль
+- Мой гараж: добавить и изменить машину.
+- Кошелёк: баланс, «Пополнить (демо)», история.
+- История заявок.
+- Уведомления, FAQ, Поддержка.
+- Выйти / удалить аккаунт (по желанию, на тестовом номере).
+
+O‘zbekcha — to‘liq nima ko‘rilsin:
+
+Kirish
+- Rol: «Автовладелец», telefon, kod 1111.
+- Ism User_ bo‘lsa — haqiqiy ism-familiya.
+- Mashina yo‘q bo‘lsa — transport tanlash.
+
+Bosh sahifa
+- Ustaxonalar, qidiruv, xizmat kartasi.
+- Filtr: tuman, xizmat, reyting, 24 soat.
+- Ustaxona ichi: nom, manzil, ish vaqti, narxlar, xodimlar, sharhlar.
+- Yozuv bilan buyurtma (sana, mashina, izoh).
+
+Xarita
+- Nuqtalar, usta tanlash, yo‘l.
+
+SOS
+- Tur, nima bo‘ldi, chaqiruv.
+- Usta qabul qilishini kutish.
+
+Buyurtma
+- Holatlar: qabul → yo‘lda → joyida → ishda → tugadi.
+- Yakunlash PIN i mijozda chiqadi.
+- Usta bilan chat.
+
+To‘lov (demo)
+- Ish tugagach hisob ochiladi.
+- Karta: «Оплатить (демо)» — «Оплачено», pul yechilmaydi.
+- Naqd: ustaga beriladi, usta tasdiqlaydi.
+- To‘lovdan keyin baho.
+
+Profil
+- Мой гараж: mashina qo‘shish/tahrir.
+- Кошелёк: balans, demo to‘ldirish, tarix.
+- Buyurtmalar tarixi.
+- Bildirishnoma, FAQ, yordam.
+- Chiqish / akkauntni o‘chirish (xohlasa, test raqamda).
+
+
+============================================================
+2. МАСТЕР (oddiy usta, do‘kon ocholmaydi)
+============================================================
+
+Русский:
+
+Вход
+- Роль «Мастер», телефон, код 1111.
+- После входа в кошельке должно быть 1 500 ₽ (приветственный бонус).
+
+Работа
+- Список срочных заказов, принять / отклонить.
+- При принятии с баланса владельца мастерской списывается 200 ₽.
+  У наёмного мастера свой отдельный «магазин» не создаётся.
+- Карта и маршрут к клиенту.
+- Статусы: выехал → на месте (нужно быть рядом) → в работе → счёт.
+- Назначить исполнителя, если заказ на мастерскую.
+- Добавить услуги и цены, фото выполненной работы, PIN клиента.
+- Наличные: «Получил наличные».
+- Карта клиента в демо: ждать, пока клиент нажмёт «Оплатить (демо)».
+- Оценить клиента.
+
+Профиль
+- Заказы, отзывы, кошелёк, пополнение (демо).
+- Мой заработок (если раздел есть).
+- Уведомления, FAQ, поддержка.
+- «Войти как автовладелец» — только если у аккаунта есть роль водителя.
+- Обычный мастер НЕ видит «Мои мастерские» и «Продвижение».
+- Выход / удаление аккаунта.
+
+O‘zbekcha:
+
+Kirish
+- Rol «Мастер», telefon, 1111.
+- Kirgach hamyonda 1 500 ₽ bonus bo‘lishi kerak.
+
+Ish
+- Shoshilinch buyurtmalar, qabul / rad.
+- Qabulda ustaxona egasi balansidan 200 ₽ ketadi.
+  Yollangan usta o‘z do‘konini ochmaydi.
+- Xarita va mijozga yo‘l.
+- Holatlar: yo‘lda → joyida (yaqin bo‘lishi kerak) → ishda → hisob.
+- Buyurtma ustaxonaga kelgan bo‘lsa, ijrochini tanlash.
+- Xizmat va narx, ish fotosi, mijoz PIN i.
+- Naqd: «Получил наличные».
+- Karta demo: mijoz «Оплатить (демо)» bosishini kutish.
+- Mijozni baholash.
+
+Profil
+- Buyurtmalar, sharhlar, hamyon, demo to‘ldirish.
+- Daromad (bo‘lsa).
+- Bildirishnoma, FAQ, yordam.
+- «Войти как автовладелец» — faqat driver roli bo‘lsa.
+- Oddiy usta «Мои мастерские» va «Продвижение» ni KO‘RMAYDI.
+- Chiqish / o‘chirish.
+
+
+============================================================
+3. ВЛАДЕЛЕЦ СЕРВИСА (do‘kon egasi)
+============================================================
+
+Русский:
+
+Вход
+- Роль «Владелец сервиса», телефон, код 1111.
+- Бонус 1 500 ₽ на гарантийный баланс.
+
+Если мастерской ещё нет
+- Создать мастерскую в 5 шагов:
+  1) название, город, адрес, телефон, точка на карте
+  2) часы работы
+  3) описание и фото
+  4) минимум 3 услуги с ценами и типом
+  5) сотрудник по 6-значному личному ID (private_id)
+- Экран «мастерская создана».
+
+Мои мастерские
+- Список, открыть карточку, править данные, услуги, фото, сотрудников.
+- «Карта мастерской»: сейчас демо, настоящие ключи кассы не обязательны.
+- Можно оставить приём карты включённым — клиент увидит оплату картой (демо).
+
+Заказы
+- Всё как у мастера: принять, статусы, счёт, наличные, демо-карта.
+- Комиссия 200 ₽ списывается с баланса владельца.
+- Если баланс < 1 000 ₽ — заказ принять нельзя, нужно пополнить (демо).
+
+Продвижение
+- Только у владельца.
+- 990 ₽ на 7 дней, списывается с кошелька.
+- После оплаты мастерская должна подниматься выше в списке.
+- Если денег мало — открывается пополнение кошелька.
+
+Профиль
+- Заказы, отзывы, кошелёк, заработок, уведомления, FAQ, поддержка.
+- «Войти как автовладелец».
+- Выход / удаление.
+
+O‘zbekcha:
+
+Kirish
+- Rol «Владелец сервиса», telefon, 1111.
+- Bonus 1 500 ₽.
+
+Ustaxona yo‘q bo‘lsa
+- 5 qadamda ochish:
+  1) nom, shahar, manzil, telefon, xarita
+  2) ish vaqti
+  3) tavsif va rasm
+  4) kamida 3 ta xizmat, narx va tur
+  5) 6 xonali shaxsiy ID bilan xodim
+- «Ustaxona yaratildi» ekrani.
+
+Мои мастерские
+- Ro‘yxat, ichi, ma’lumot, xizmat, rasm, xodim.
+- «Карта мастерской»: hozir demo, haqiqiy kassa kaliti shart emas.
+- Karta qabulini yoqib qo‘yish mumkin — mijoz demo karta ko‘radi.
+
+Buyurtmalar
+- Usta kabi: qabul, holat, hisob, naqd, demo karta.
+- 200 ₽ egasi balansidan ketadi.
+- Balans 1 000 ₽ dan kam bo‘lsa qabul qilinmaydi, demo to‘ldirish kerak.
+
+Продвижение
+- Faqat egada.
+- 990 ₽ / 7 kun, hamyondan.
+- To‘lovdan keyin ustaxona ro‘yxatda yuqoriroq turishi kerak.
+- Pul yetmasa hamyon ochiladi.
+
+Profil
+- Buyurtmalar, sharhlar, hamyon, daromad, bildirishnoma, FAQ, yordam.
+- «Войти как автовладелец».
+- Chiqish / o‘chirish.
+
+
+============================================================
+4. Mijozga qisqa tushuntirish (yuborish uchun)
+============================================================
+
+Русский текст для клиента:
+
+Здравствуйте. Приложение Check Auto можно проверять уже сейчас.
+
+Пока ЮKassa ещё не подключена, все онлайн-оплаты работают в демо-режиме:
+пополнение кошелька и оплата заказа картой проходят сразу, реальные деньги не списываются.
+Наличные можно проверить как обычно: клиент платит мастеру, мастер нажимает «Получил наличные».
+
+Новым мастерам и владельцам сервиса на баланс начисляется 1 500 ₽, чтобы можно было принимать заказы
+(для принятия нужно минимум 1 000 ₽, за каждый заказ списывается 200 ₽).
+
+Код входа сейчас: 1111.
+Проверьте, пожалуйста, все роли: автовладелец, мастер и владелец сервиса — по списку экранов выше.
+
+O‘zbekcha:
+
+Assalomu alaykum. Check Auto ilovasini hozir tekshirish mumkin.
+
+ЮKassa hali ulanmagan, shuning uchun onlayn to‘lovlar demo:
+hamyon to‘ldirish va buyurtmani karta bilan to‘lash darhol o‘tadi, haqiqiy pul yechilmaydi.
+Naqdni odatdagidek tekshirish mumkin: mijoz ustaga beradi, usta «Получил наличные» bosadi.
+
+Yangi usta va do‘kon egasiga balansga 1 500 ₽ tushadi, buyurtma qabul qilish uchun
+(kamida 1 000 ₽ kerak, har buyurtmadan 200 ₽ yechiladi).
+
+Kirish kodi hozir: 1111.
+Iltimos, uchala rolni ham tekshiring: avtovladelets, master va do‘kon egasi — yuqoridagi ro‘yxat bo‘yicha.

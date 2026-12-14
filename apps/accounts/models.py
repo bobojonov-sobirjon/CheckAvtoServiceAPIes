@@ -92,6 +92,45 @@ class CustomUser(AbstractUser):
         auto_now=True,
         verbose_name="Дата обновления"
     )
+    notifications_enabled = models.BooleanField(
+        default=True,
+        verbose_name="Уведомления включены",
+    )
+
+    # Owner (магазин egasi): ONE Robokassa shop for all their workshops.
+    # Client order card payments → this merchant. Platform .env → only balance top-ups.
+    robokassa_enabled = models.BooleanField(
+        default=False,
+        verbose_name="Приём карты (Robokassa) включён",
+    )
+    robokassa_merchant_login = models.CharField(
+        max_length=128,
+        blank=True,
+        default='',
+        verbose_name="Robokassa MerchantLogin",
+    )
+    robokassa_password1 = models.CharField(
+        max_length=128,
+        blank=True,
+        default='',
+        verbose_name="Robokassa Пароль #1",
+    )
+    robokassa_password2 = models.CharField(
+        max_length=128,
+        blank=True,
+        default='',
+        verbose_name="Robokassa Пароль #2",
+    )
+    robokassa_is_test = models.BooleanField(
+        default=False,
+        verbose_name="Robokassa тестовый режим",
+    )
+    robokassa_hash_alg = models.CharField(
+        max_length=16,
+        blank=True,
+        default='md5',
+        verbose_name="Robokassa hash",
+    )
 
     # Use email as the username field
     USERNAME_FIELD = 'email'
@@ -150,6 +189,22 @@ class CustomUser(AbstractUser):
             return groups.first().name
         return 'Нет роли'
 
+    def has_robokassa_credentials(self) -> bool:
+        return bool(
+            (self.robokassa_merchant_login or '').strip()
+            and (self.robokassa_password1 or '').strip()
+            and (self.robokassa_password2 or '').strip()
+        )
+
+    def accepts_card_payment(self) -> bool:
+        try:
+            from .fake_payments import payments_are_fake
+            if payments_are_fake():
+                return True
+        except Exception:
+            pass
+        return bool(self.robokassa_enabled and self.has_robokassa_credentials())
+
 
 class UserBalance(models.Model):
     """
@@ -202,7 +257,7 @@ class UserBalance(models.Model):
         Списывает сумму с баланса
         """
         if self.can_afford_order(amount):
-            self.amount -= Decimal(str(amount))
+            self.amount = Decimal(str(self.amount)) - Decimal(str(amount))
             self.save()
             return True
         return False
@@ -211,7 +266,7 @@ class UserBalance(models.Model):
         """
         Добавляет сумму к балансу
         """
-        self.amount += Decimal(str(amount))
+        self.amount = Decimal(str(self.amount)) + Decimal(str(amount))
         self.save()
 
     @classmethod
@@ -221,7 +276,7 @@ class UserBalance(models.Model):
         """
         balance, created = cls.objects.get_or_create(
             user=user,
-            defaults={'amount': 0.00}
+            defaults={'amount': Decimal('0.00')}
         )
         return balance
 
@@ -331,6 +386,7 @@ class PaymentStatus(models.TextChoices):
 
 class PaymentKind(models.TextChoices):
     ORDER = 'order', 'Оплата заказа'
+    BALANCE_TOPUP = 'balance_topup', 'Пополнение кошелька'
     MASTER_TOPUP = 'master_topup', 'Пополнение баланса мастера'
 
 
@@ -341,7 +397,13 @@ class PaymentTransaction(models.Model):
     """
 
     kind = models.CharField(max_length=32, choices=PaymentKind.choices, verbose_name='Тип')
-    status = models.CharField(max_length=20, choices=PaymentStatus.choices, default=PaymentStatus.PENDING, db_index=True)
+    status = models.CharField(
+        max_length=20,
+        choices=PaymentStatus.choices,
+        default=PaymentStatus.PENDING,
+        db_index=True,
+        verbose_name='Статус',
+    )
 
     # Кто инициировал оплату (например Owner), и кто получатель средств (user у intent)
     initiated_by = models.ForeignKey(
@@ -405,6 +467,24 @@ class PaymentTransaction(models.Model):
 
     def __str__(self):
         return f'{self.kind} {self.status} {self.amount}₽ intent={self.intent_id}'
+
+
+class MasterBalanceTopUp(PaymentTransaction):
+    """Админ: только пополнение баланса (можно создавать вручную)."""
+
+    class Meta:
+        proxy = True
+        verbose_name = 'Пополнение баланса'
+        verbose_name_plural = 'Пополнение баланса'
+
+
+class OrderPayment(PaymentTransaction):
+    """Админ: оплаты заказов (только просмотр / фильтр)."""
+
+    class Meta:
+        proxy = True
+        verbose_name = 'Оплата заказа'
+        verbose_name_plural = 'Оплаты заказов'
 
 
 class MasterAvailableBalance(models.Model):
@@ -716,5 +796,81 @@ class UserDevice(models.Model):
 
     def __str__(self):
         return f'{self.user_id} {self.device_type} active={self.is_active}'
+
+
+class SupportRequest(models.Model):
+    """Обращение в поддержку из приложения."""
+
+    user = models.ForeignKey(
+        CustomUser,
+        on_delete=models.CASCADE,
+        related_name='support_requests',
+        verbose_name='Пользователь',
+    )
+    message = models.TextField(verbose_name='Сообщение')
+    created_at = models.DateTimeField(auto_now_add=True, verbose_name='Дата')
+
+    class Meta:
+        verbose_name = 'Обращение в поддержку'
+        verbose_name_plural = 'Обращения в поддержку'
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f'{self.user_id}: {self.message[:40]}'
+
+
+class AccountDeletion(models.Model):
+    """Запрос на удаление аккаунта. История заказов сохраняется."""
+
+    user = models.ForeignKey(
+        CustomUser,
+        on_delete=models.CASCADE,
+        related_name='deletion_requests',
+        verbose_name='Пользователь',
+    )
+    reason = models.TextField(verbose_name='Причина')
+    created_at = models.DateTimeField(auto_now_add=True, verbose_name='Дата')
+
+    class Meta:
+        verbose_name = 'Удаление аккаунта'
+        verbose_name_plural = 'Удаления аккаунтов'
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f'{self.user_id}: {self.reason[:40]}'
+
+
+class AppNotification(models.Model):
+    """In-app уведомление. Сохраняется при отправке push (кроме чата)."""
+
+    user = models.ForeignKey(
+        CustomUser,
+        on_delete=models.CASCADE,
+        related_name='app_notifications',
+        verbose_name='Пользователь',
+    )
+    title = models.CharField(max_length=255, verbose_name='Заголовок')
+    body = models.TextField(blank=True, default='', verbose_name='Текст')
+    kind = models.CharField(
+        max_length=64,
+        blank=True,
+        default='',
+        db_index=True,
+        verbose_name='Тип',
+    )
+    extra = models.JSONField(default=dict, blank=True, verbose_name='Данные')
+    is_read = models.BooleanField(default=False, verbose_name='Прочитано')
+    created_at = models.DateTimeField(auto_now_add=True, verbose_name='Дата')
+
+    class Meta:
+        verbose_name = 'Уведомление'
+        verbose_name_plural = 'Уведомления'
+        ordering = ['-created_at']
+        indexes = [
+            models.Index(fields=['user', 'is_read', '-created_at']),
+        ]
+
+    def __str__(self):
+        return f'{self.user_id}: {self.title[:40]}'
 
 

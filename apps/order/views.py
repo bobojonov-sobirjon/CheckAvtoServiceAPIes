@@ -7,7 +7,6 @@ from rest_framework.pagination import PageNumberPagination
 from django_filters.rest_framework import DjangoFilterBackend
 from django.db.models import Q
 from django.contrib.auth import get_user_model
-import uuid
 
 from drf_spectacular.utils import extend_schema, OpenApiParameter, OpenApiExample
 from drf_spectacular.types import OpenApiTypes
@@ -19,6 +18,7 @@ from .models import (
     OrderStatus,
     OrderType,
     OrderPaymentStatus,
+    OrderPaymentMethod,
     Rating,
     OrderService,
     Review,
@@ -26,6 +26,10 @@ from .models import (
     MasterCancelReason,
     MasterOrderCancellation,
     OrderWorkCompletionImage,
+    ClientCancelReason,
+    CLIENT_CANCEL_MASTER_FAULT_REASONS,
+    CLIENT_CANCEL_REASON_GROUPS,
+    MASTER_CANCEL_REASON_GROUPS,
 )
 from .workflow import (
     assert_booking_date_allowed_for_master,
@@ -40,9 +44,15 @@ from .serializers import (
     ReviewSerializer, ReviewCreateSerializer
 )
 from .permissions import IsOrderOwnerOrMaster, IsOrderOwner, IsMaster
-from .sbp_payment import compute_order_services_total, effective_sbp_amount, create_order_payment_intent
-from apps.accounts.alfa_orders import register_order
-from apps.master.models import Master
+from .sbp_payment import compute_order_services_total, effective_sbp_amount
+from apps.accounts.robokassa import (
+    RobokassaConfigError,
+    build_payment_url,
+    format_out_sum,
+    is_robokassa_url,
+    merchant_from_master,
+)
+from apps.master.models import Master, MasterEmployee
 from apps.master.serializers import MasterSerializer
 from apps.accounts.models import UserBalance, SbpPaymentIntent
 from apps.accounts.models import PaymentTransaction, PaymentKind, PaymentStatus
@@ -56,6 +66,27 @@ from channels.layers import get_channel_layer
 from math import radians, sin, cos, sqrt, atan2
 
 from apps.order.api.ws_serializers import order_to_ws_dict, order_to_ws_response
+from apps.categories.models import Category
+
+
+def apply_order_category_filter(orders, category_id):
+    """Заказ SOS хранит by_order, фильтр сервиса приходит с by_master. Связь — service_type и имя."""
+    try:
+        category = Category.objects.get(id=int(category_id))
+    except (Category.DoesNotExist, ValueError, TypeError):
+        return orders
+
+    if category.type_category in ('by_order', 'by_master'):
+        conditions = Q()
+        if category.service_type:
+            conditions |= Q(category__service_type__icontains=category.service_type)
+        if category.name:
+            conditions |= Q(category__name__icontains=category.name)
+        if conditions:
+            return orders.filter(conditions).distinct()
+        return orders
+
+    return orders.filter(category__id=category.id).distinct()
 
 User = get_user_model()
 
@@ -68,6 +99,187 @@ def _safe_push(user, *, title: str, body: str, data: dict[str, str] | None = Non
         send_push_to_user(user=user, title=title, body=body, data=data)
     except Exception:
         return
+
+
+def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    radius = 6371.0
+    lat1_rad = radians(lat1)
+    lon1_rad = radians(lon1)
+    lat2_rad = radians(lat2)
+    lon2_rad = radians(lon2)
+    dlat = lat2_rad - lat1_rad
+    dlon = lon2_rad - lon1_rad
+    a = sin(dlat / 2) ** 2 + cos(lat1_rad) * cos(lat2_rad) * sin(dlon / 2) ** 2
+    c = 2 * atan2(sqrt(a), sqrt(1 - a))
+    return radius * c
+
+
+def _user_is_workshop_staff(user, workshop) -> bool:
+    """Владелец мастерской или нанятый мастер этой же мастерской."""
+    if not user or not workshop:
+        return False
+    if workshop.user_id == user.id:
+        return True
+    return MasterEmployee.objects.filter(master=workshop, employee=user).exists()
+
+
+def _staff_users(workshops) -> list:
+    """Владелец и все нанятые мастера. Владелец может не открывать приложение."""
+    users = []
+    seen = set()
+    for workshop in workshops:
+        candidates = []
+        owner = getattr(workshop, "user", None)
+        if owner is not None:
+            candidates.append(owner)
+        for link in workshop.employees.all():
+            if link.employee_id and link.employee is not None:
+                candidates.append(link.employee)
+        for staff_user in candidates:
+            if staff_user.id in seen:
+                continue
+            seen.add(staff_user.id)
+            users.append(staff_user)
+    return users
+
+
+def _offer_order_to_users(order, users, *, title: str, body: str, push_type: str) -> None:
+    users = [user for user in users if user is not None]
+    if not users:
+        return
+    order.masters.add(*users)
+    channel_layer = get_channel_layer()
+    ws_event = {"type": "sos_order", "data": order_to_ws_response(order)}
+    payload = {
+        "type": push_type,
+        "order_id": str(order.id),
+        "order_type": str(order.order_type),
+    }
+    for staff_user in users:
+        try:
+            if channel_layer is not None:
+                async_to_sync(channel_layer.group_send)(f"sos_orders_{staff_user.id}", ws_event)
+        except Exception:
+            pass
+        _safe_push(staff_user, title=title, body=body, data=payload)
+
+
+def _matching_sos_workshops(order):
+    try:
+        order_lat = float(order.latitude) if order.latitude is not None else None
+        order_lon = float(order.longitude) if order.longitude is not None else None
+    except Exception:
+        return []
+    if order_lat is None or order_lon is None:
+        return []
+
+    # by_order (SOS) и by_master — разные ID. Связываем через service_type / имя.
+    order_categories = list(order.category.all())
+    category_ids = [c.id for c in order_categories]
+    category_q = Q(category__id__in=category_ids) | Q(
+        master_services__master_service_items__category_id__in=category_ids
+    )
+    for category in order_categories:
+        if category.service_type:
+            category_q |= Q(category__service_type__icontains=category.service_type)
+            category_q |= Q(
+                master_services__master_service_items__category__service_type__icontains=category.service_type
+            )
+        if category.name:
+            category_q |= Q(category__name__icontains=category.name)
+            category_q |= Q(
+                master_services__master_service_items__category__name__icontains=category.name
+            )
+            category_q |= Q(master_services__master_service_items__name__icontains=category.name)
+
+    radius_km = float(getattr(dj_settings, "SOS_BROADCAST_RADIUS_KM", 50))
+    masters = (
+        Master.objects.exclude(latitude__isnull=True)
+        .exclude(longitude__isnull=True)
+        .filter(category_q)
+        .distinct()
+        .select_related("user")
+        .prefetch_related("employees__employee")
+    )
+    matched = []
+    for workshop in masters:
+        try:
+            distance = _haversine_km(order_lat, order_lon, float(workshop.latitude), float(workshop.longitude))
+        except Exception:
+            continue
+        if distance <= radius_km:
+            matched.append((distance, workshop))
+
+    # Если в радиусе нет мастерских нужной категории — предлагаем любым ближайшим в радиусе.
+    if not matched:
+        nearby = (
+            Master.objects.exclude(latitude__isnull=True)
+            .exclude(longitude__isnull=True)
+            .select_related("user")
+            .prefetch_related("employees__employee")
+        )
+        for workshop in nearby:
+            try:
+                distance = _haversine_km(
+                    order_lat, order_lon, float(workshop.latitude), float(workshop.longitude)
+                )
+            except Exception:
+                continue
+            if distance <= radius_km:
+                matched.append((distance, workshop))
+
+    matched.sort(key=lambda item: item[0])
+    return [workshop for _distance, workshop in matched]
+
+
+def _workshops_for_user(user) -> list:
+    """Все мастерские, где пользователь владелец или нанятый мастер."""
+    workshops = list(user.master_profiles.all())
+    workshops.extend(Master.objects.filter(employees__employee=user).distinct())
+    seen = set()
+    unique = []
+    for workshop in workshops:
+        if workshop.id in seen:
+            continue
+        seen.add(workshop.id)
+        unique.append(workshop)
+    return unique
+
+
+def _resolve_accept_workshop(user, order):
+    """
+    Заказ всегда пишется на мастерскую.
+    Принять может владелец или нанятый мастер этой мастерской.
+    """
+    if order.master_id:
+        if _user_is_workshop_staff(user, order.master):
+            return order.master
+        return None
+
+    offered = order.masters.filter(id=user.id).exists()
+    matching = _matching_sos_workshops(order)
+    mine = [workshop for workshop in matching if _user_is_workshop_staff(user, workshop)]
+    all_mine = _workshops_for_user(user)
+
+    if offered:
+        # В очереди предложения — берём подходящую мастерскую, иначе любую свою.
+        if mine:
+            return mine[0]
+        return all_mine[0] if all_mine else None
+
+    # SOS из «available»: рядом подходящая мастерская, даже если broadcast ещё не добавил в masters.
+    if order.order_type == OrderType.SOS and mine:
+        return mine[0]
+    return None
+
+
+def _user_operates_order(user, order) -> bool:
+    """Дальше ведёт тот, кто принял, либо владелец мастерской, на которую записан заказ."""
+    if not order.master_id:
+        return False
+    if order.master.user_id == user.id:
+        return True
+    return order.masters.filter(id=user.id).exists()
 
 
 class OrderPagination(PageNumberPagination):
@@ -260,15 +472,17 @@ class ScheduledOrderCreateView(APIView):
                 schedule_offer_deadline_tasks(order_id=order.id, deadline=deadline)
             except Exception:
                 pass
-            # push -> выбранный мастер
-            if order.master and getattr(order.master, 'user', None):
-                _safe_push(
-                    order.master.user,
+            # Владелец и нанятые мастера выбранной мастерской.
+            if order.master_id:
+                workshop = Master.objects.select_related('user').prefetch_related('employees__employee').get(id=order.master_id)
+                _offer_order_to_users(
+                    order,
+                    _staff_users([workshop]),
                     title='Новый заказ',
                     body=f'Заказ №{order.id}: требуется ваш ответ. Примите или отклоните в течение ограниченного времени.',
-                    data={'type': 'order_created', 'order_id': str(order.id), 'order_type': str(order.order_type)},
+                    push_type='order_created',
                 )
-            order_serializer = OrderSerializer(order)
+            order_serializer = OrderSerializer(order, context={'request': request})
             return Response({
                 'message': 'Ваш заказ успешно создан и отправлен мастеру',
                 'order': order_serializer.data
@@ -437,10 +651,10 @@ class SOSOrderCreateView(APIView):
         if serializer.is_valid():
             order = serializer.save(user=request.user)
             print(f"[SOS][CREATE] order_id={order.id} driver_user_id={request.user.id} lat={order.latitude} lon={order.longitude}")
-            # Deadline for SOS broadcast offers (default 120 seconds)
+            # Deadline for SOS broadcast offers (default 15 minutes)
             try:
-                seconds = int(getattr(dj_settings, 'SOS_BROADCAST_RESPONSE_SECONDS', 120))
-                deadline = timezone.now() + timezone.timedelta(seconds=seconds)
+                minutes = int(getattr(dj_settings, 'MASTER_OFFER_RESPONSE_MINUTES', 15))
+                deadline = timezone.now() + timezone.timedelta(minutes=minutes)
                 order.master_response_deadline = deadline
                 order.save(update_fields=['master_response_deadline', 'updated_at'])
                 schedule_offer_deadline_tasks(order_id=order.id, deadline=deadline)
@@ -448,82 +662,28 @@ class SOSOrderCreateView(APIView):
                 deadline = None
             print(f"[SOS][DEADLINE] order_id={order.id} deadline={order.master_response_deadline}")
 
-            # Broadcast to masters within radius (default 50km) and matching categories/services.
-            channel_layer = get_channel_layer()
+            # Broadcast to the workshop owner and hired masters within radius.
             radius_km = float(getattr(dj_settings, 'SOS_BROADCAST_RADIUS_KM', 50))
             print(f"[SOS][BROADCAST] order_id={order.id} radius_km={radius_km} direct_master=no")
-
-            def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
-                R = 6371.0
-                lat1_rad = radians(lat1)
-                lon1_rad = radians(lon1)
-                lat2_rad = radians(lat2)
-                lon2_rad = radians(lon2)
-                dlat = lat2_rad - lat1_rad
-                dlon = lon2_rad - lon1_rad
-                a = sin(dlat / 2) ** 2 + cos(lat1_rad) * cos(lat2_rad) * sin(dlon / 2) ** 2
-                c = 2 * atan2(sqrt(a), sqrt(1 - a))
-                return R * c
-
-            # WS payload: match HTTP-ish response shape
-            ws_payload = order_to_ws_response(order)
-            ws_event = {"type": "sos_order", "data": ws_payload}
-
-            # Broadcast by radius + category/service match
-            try:
-                order_lat = float(order.latitude) if order.latitude is not None else None
-                order_lon = float(order.longitude) if order.longitude is not None else None
-            except Exception:
-                order_lat, order_lon = None, None
 
             order_category_ids = list(order.category.values_list("id", flat=True))
             print(f"[SOS][CATEGORIES] order_id={order.id} category_ids={order_category_ids}")
 
-            if order_lat is not None and order_lon is not None:
-                # Filter by category (Master.category) OR by actual service items (MasterServiceItems.category)
-                masters = (
-                    Master.objects.exclude(latitude__isnull=True)
-                    .exclude(longitude__isnull=True)
-                    .filter(
-                        Q(category__id__in=order_category_ids)
-                        | Q(master_services__master_service_items__category_id__in=order_category_ids)
-                    )
-                    .distinct()
-                    .select_related("user")
+            matched = _matching_sos_workshops(order)
+            if order.latitude is None or order.longitude is None:
+                print(f"[SOS][CREATE_ERR] order_id={order.id} missing lat/lon -> cannot broadcast")
+            else:
+                selected_users = _staff_users(matched)
+                print(f"[SOS][ELIGIBLE] order_id={order.id} workshop_ids={[m.id for m in matched]} master_user_ids={[u.id for u in selected_users]}")
+                _offer_order_to_users(
+                    order,
+                    selected_users,
+                    title="Срочный заказ (SOS)",
+                    body=f"Новый SOS заказ №{order.id}. Откройте приложение, чтобы принять или отклонить.",
+                    push_type="sos_offer",
                 )
 
-                selected_users = []
-                for m in masters:
-                    try:
-                        d = haversine_km(order_lat, order_lon, float(m.latitude), float(m.longitude))
-                    except Exception:
-                        continue
-                    if d <= radius_km and getattr(m, "user", None):
-                        selected_users.append(m.user)
-
-                if selected_users:
-                    order.masters.add(*selected_users)
-                    print(f"[SOS][ELIGIBLE] order_id={order.id} master_user_ids={[u.id for u in selected_users]}")
-                    # WS fan-out
-                    for u in selected_users:
-                        try:
-                            async_to_sync(channel_layer.group_send)(f"sos_orders_{u.id}", ws_event)
-                        except Exception:
-                            continue
-                    # Push fan-out (best-effort)
-                    for u in selected_users:
-                        _safe_push(
-                            u,
-                            title="Срочный заказ (SOS)",
-                            body=f"Новый SOS заказ №{order.id}. Откройте приложение, чтобы принять или отклонить.",
-                            data={"type": "sos_offer", "order_id": str(order.id), "order_type": str(order.order_type)},
-                        )
-                else:
-                    print(f"[SOS][ELIGIBLE] order_id={order.id} master_user_ids=[] (none within radius/category)")
-            else:
-                print(f"[SOS][CREATE_ERR] order_id={order.id} missing lat/lon -> cannot broadcast")
-
-            order_serializer = OrderSerializer(order)
+            order_serializer = OrderSerializer(order, context={'request': request})
             return Response({
                 'message': 'Ваш экстренный заказ успешно создан и отправлен мастерам поблизости',
                 'order': order_serializer.data
@@ -776,10 +936,11 @@ class OrderListCreateView(APIView):
     def get_queryset(self):
         user = self.request.user
         
-        # Если пользователь - мастер, показываем заказы, назначенные ему
-        master = user.master_profiles.first()
-        if master:
-            return Order.objects.filter(master=master)
+        # Мастерская владельца и мастерские, где пользователь нанят.
+        workshop_ids = set(user.master_profiles.values_list('id', flat=True))
+        workshop_ids.update(user.master_employments.values_list('master_id', flat=True))
+        if workshop_ids:
+            return Order.objects.filter(master_id__in=workshop_ids)
         
         # Если обычный пользователь, показываем только его заказы
         return Order.objects.filter(user=user)
@@ -807,7 +968,7 @@ class OrderListCreateView(APIView):
         # Применяем фильтры
         queryset = self.apply_filters(queryset, request)
         
-        serializer = OrderSerializer(queryset, many=True)
+        serializer = OrderSerializer(queryset, many=True, context={'request': request})
         return Response(serializer.data)
 
     def apply_filters(self, queryset, request):
@@ -882,7 +1043,7 @@ class OrderDetailView(APIView):
                 status=status.HTTP_404_NOT_FOUND
             )
         
-        serializer = OrderSerializer(order)
+        serializer = OrderSerializer(order, context={'request': request})
         return Response(serializer.data)
 
     @extend_schema(
@@ -1147,23 +1308,7 @@ GET /api/order/by-user/?order_type=scheduled&status=pending
                 category_id = int(category_filter)
                 category = Category.objects.get(id=category_id)
                 
-                # Если это by_order категория - используем smart filter через service_type
-                if category.type_category == 'by_order':
-                    category_conditions = Q()
-                    
-                    if category.service_type:
-                        # Ищем заказы с похожим service_type
-                        category_conditions |= Q(category__service_type__icontains=category.service_type)
-                    
-                    if category.name:
-                        # Также ищем по имени категории
-                        category_conditions |= Q(category__name__icontains=category.name)
-                    
-                    if category_conditions:
-                        orders = orders.filter(category_conditions)
-                else:
-                    # Для других типов - прямой фильтр по ID
-                    orders = orders.filter(category__id=category_id)
+                orders = apply_order_category_filter(orders, category_id)
                     
             except Category.DoesNotExist:
                 pass
@@ -1362,52 +1507,43 @@ GET /api/order/by-master/?order_type=scheduled&status=pending
     )
     def get(self, request):
         """Получить заказы текущего мастера в области"""
-        # Проверяем, что пользователь является мастером
-        try:
-            master = request.user.master_profiles.first()
-            if not master:
-                return Response(
-                    {'error': 'Пользователь не является мастером'}, 
-                    status=status.HTTP_403_FORBIDDEN
-                )
-        except AttributeError:
+        workshop_ids = set(request.user.master_profiles.values_list('id', flat=True))
+        workshop_ids.update(request.user.master_employments.values_list('master_id', flat=True))
+        if not workshop_ids:
             return Response(
-                {'error': 'Пользователь не является мастером'}, 
+                {'error': 'Пользователь не является мастером'},
                 status=status.HTTP_403_FORBIDDEN
             )
+
+        # История мастерской: заказ записан на мастерскую, не на личный профиль мастера.
+        orders = Order.objects.filter(master_id__in=workshop_ids)
         
-        # Получаем заказы для текущего мастера через foreign key
-        orders = Order.objects.filter(master=master)
-        
-        # Фильтр is_new - новые заказы (master=null и masters пустой)
+        # Фильтр is_new — предложения, ещё не принятые (пользователь в очереди masters).
         is_new = request.query_params.get('is_new', '').lower() == 'true'
         if is_new:
-            from django.db.models import Count
-            # Показываем заказы без мастера
-            orders = Order.objects.annotate(
-                masters_count=Count('masters')
-            ).filter(
+            orders = Order.objects.filter(
                 master__isnull=True,
-                masters_count=0
+                status=OrderStatus.PENDING,
+                masters=request.user,
             )
         
         # Фильтр is_work — активные после принятия (в пути / прибыл / в работе)
         is_work = request.query_params.get('is_work', '').lower() == 'true'
         if is_work:
             orders = Order.objects.filter(
-                master=master,
+                master_id__in=workshop_ids,
                 status__in=[
                     OrderStatus.ACCEPTED,
                     OrderStatus.ON_THE_WAY,
                     OrderStatus.ARRIVED,
                     OrderStatus.IN_PROGRESS,
                 ],
-            )
+            ).filter(Q(masters=request.user) | Q(master__user=request.user))
         
         # Фильтр is_archive - завершенные заказы (COMPLETED)
         is_archive = request.query_params.get('is_archive', '').lower() == 'true'
         if is_archive:
-            orders = Order.objects.filter(master=master, status=OrderStatus.COMPLETED)
+            orders = Order.objects.filter(master_id__in=workshop_ids, status=OrderStatus.COMPLETED)
         
         # Фильтр по статусу
         status_filter = request.query_params.get('status')
@@ -1433,23 +1569,7 @@ GET /api/order/by-master/?order_type=scheduled&status=pending
                 category_id = int(category_filter)
                 category = Category.objects.get(id=category_id)
                 
-                # Если это by_order категория - используем smart filter через service_type
-                if category.type_category == 'by_order':
-                    category_conditions = Q()
-                    
-                    if category.service_type:
-                        # Ищем заказы с похожим service_type
-                        category_conditions |= Q(category__service_type__icontains=category.service_type)
-                    
-                    if category.name:
-                        # Также ищем по имени категории
-                        category_conditions |= Q(category__name__icontains=category.name)
-                    
-                    if category_conditions:
-                        orders = orders.filter(category_conditions)
-                else:
-                    # Для других типов - прямой фильтр по ID
-                    orders = orders.filter(category__id=category_id)
+                orders = apply_order_category_filter(orders, category_id)
                     
             except Category.DoesNotExist:
                 pass
@@ -1581,7 +1701,7 @@ class UpdateOrderStatusView(APIView):
                 data={'type': 'order_status', 'order_id': str(order.id), 'status': str(order.status)},
             )
             
-            serializer = OrderSerializer(order)
+            serializer = OrderSerializer(order, context={'request': request})
             return Response(serializer.data)
         
         except Order.DoesNotExist:
@@ -1603,40 +1723,28 @@ class DeclineOrderView(APIView):
         except Order.DoesNotExist:
             return Response({'error': 'Заказ не найден'}, status=status.HTTP_404_NOT_FOUND)
 
-        master = request.user.master_profiles.first()
-        if order.master and master and order.master.id != master.id:
+        if order.status != OrderStatus.PENDING:
+            return Response({'error': 'Заказ уже недоступен для отклонения'}, status=status.HTTP_400_BAD_REQUEST)
+
+        offered = order.masters.filter(id=request.user.id).exists()
+        staff = bool(order.master_id and _user_is_workshop_staff(request.user, order.master))
+        if not offered and not staff:
             return Response({'error': 'Заказ уже назначен другому мастеру'}, status=status.HTTP_400_BAD_REQUEST)
 
-        # SOS broadcast: decline only removes this master from offer queue.
-        # Do NOT reject the whole order unless nobody is left.
-        if order.order_type == OrderType.SOS and order.status == OrderStatus.PENDING and not order.master:
-            # only eligible masters can decline
-            if order.masters.filter(id=request.user.id).exists():
-                order.masters.remove(request.user)
-                # If nobody left -> reject order
-                if order.masters.count() == 0:
-                    order.status = OrderStatus.REJECTED
-                    order.master_response_deadline = None
-                    order.save(update_fields=['status', 'master_response_deadline', 'updated_at'])
+        # Один мастер отказался — остальные мастера этой мастерской ещё могут взять заказ.
+        if offered:
+            order.masters.remove(request.user)
+        if order.masters.exists():
+            return Response({'message': 'Вы отклонили заказ. Он остаётся другим мастерам мастерской.', 'order_id': order.id}, status=status.HTTP_200_OK)
 
-                    _safe_push(
-                        order.user,
-                        title='Заказ отклонён',
-                        body=f'Заказ №{order.id}: все мастера отклонили SOS запрос. Создайте новый заказ или попробуйте позже.',
-                        data={'type': 'order_declined', 'order_id': str(order.id)},
-                    )
-                return Response({'message': 'SOS отклонён', 'order_id': order.id}, status=status.HTTP_200_OK)
-
-        # Scheduled / direct-master flow: reject whole order
-        order.master = None
         order.status = OrderStatus.REJECTED
         order.master_response_deadline = None
-        order.save(update_fields=['master', 'status', 'master_response_deadline', 'updated_at'])
+        order.save(update_fields=['status', 'master_response_deadline', 'updated_at'])
 
         _safe_push(
             order.user,
             title='Заказ отклонён',
-            body=f'Заказ №{order.id}: мастер отклонил заявку. Вы можете выбрать другого мастера или создать новый заказ.',
+            body=f'Заказ №{order.id}: мастера отклонили заявку. Вы можете выбрать другую мастерскую или создать новый заказ.',
             data={'type': 'order_declined', 'order_id': str(order.id)},
         )
 
@@ -1719,19 +1827,15 @@ class AcceptOrderView(APIView):
                     status=status.HTTP_400_BAD_REQUEST,
                 )
             
-            # Проверяем, что заказ не назначен другому мастеру
-            master = request.user.master_profiles.first()
-            if order.master and order.master.id != master.id:
+            workshop = _resolve_accept_workshop(request.user, order)
+            if workshop is None:
+                if order.order_type == OrderType.SOS and not order.master_id:
+                    return Response({'error': 'Вы не в очереди предложений по этому SOS заказу'}, status=status.HTTP_400_BAD_REQUEST)
                 return Response(
-                    {'error': 'Заказ уже назначен другому мастеру'}, 
+                    {'error': 'Заказ уже назначен другому мастеру'},
                     status=status.HTTP_400_BAD_REQUEST
                 )
 
-            # SOS broadcast: only eligible masters can accept, and only while deadline not passed
-            if order.order_type == OrderType.SOS and order.status == OrderStatus.PENDING and not order.master:
-                if not order.masters.filter(id=request.user.id).exists():
-                    return Response({'error': 'Вы не в очереди предложений по этому SOS заказу'}, status=status.HTTP_400_BAD_REQUEST)
-            
             # Проверяем, что заказ не истек
             if order.is_expired():
                 order.mark_as_cancelled_if_expired()
@@ -1740,66 +1844,68 @@ class AcceptOrderView(APIView):
                     status=status.HTTP_400_BAD_REQUEST
                 )
             
-            # Проверяем баланс мастера (кто принимает заказ)
-            user_balance = UserBalance.get_or_create_balance(request.user)
+            # Баланс мастерской (владельца). Нанятый мастер берёт заказ, платит магазин.
+            payer = workshop.user
+            user_balance = UserBalance.get_or_create_balance(payer)
             if not user_balance.has_minimum_balance(1000):
                 return Response({
-                    'error': 'На балансе должно быть минимум 1000 ₽, чтобы брать заказы в работу',
+                    'error': 'На балансе мастерской должно быть минимум 1000 ₽, чтобы брать заказы в работу',
                     'current_balance': float(user_balance.amount),
                     'required_balance': 1000
                 }, status=status.HTTP_400_BAD_REQUEST)
             
-            # Проверяем, может ли пользователь позволить себе заказ (200 ₽)
             if not user_balance.can_afford_order(200):
                 return Response({
-                    'error': 'Недостаточно средств для принятия заказа. Требуется 200 ₽',
+                    'error': 'Недостаточно средств на балансе мастерской. Требуется 200 ₽',
                     'current_balance': float(user_balance.amount),
                     'required_amount': 200
                 }, status=status.HTTP_400_BAD_REQUEST)
             
-            # Списываем 200 ₽ с баланса
             if user_balance.deduct_amount(200):
-                # Назначаем заказ текущему мастеру; дальше — workflow (в пути → прибыл → в работе)
-                order.master = master
+                # Заказ пишется на мастерскую. Принявший мастер остаётся в masters.
+                order.master = workshop
                 order.status = OrderStatus.ACCEPTED
                 order.accepted_at = timezone.now()
                 order.master_response_deadline = None
-                order.save(update_fields=['master', 'status', 'accepted_at', 'master_response_deadline', 'updated_at'])
+                # SOS: если у мастерской нет своей Robokassa — только наличные
+                if not workshop.accepts_card_payment():
+                    order.payment_method = OrderPaymentMethod.CASH
+                    order.save(update_fields=[
+                        'master', 'status', 'accepted_at', 'master_response_deadline',
+                        'payment_method', 'updated_at',
+                    ])
+                else:
+                    order.save(update_fields=['master', 'status', 'accepted_at', 'master_response_deadline', 'updated_at'])
 
-                # SOS broadcast: close offers for other masters + notify via WS (best-effort)
                 try:
-                    if order.order_type == OrderType.SOS:
-                        other_ids = list(order.masters.exclude(id=request.user.id).values_list("id", flat=True))
-                        # Keep only accepted master in queue/history
-                        order.masters.clear()
-                        order.masters.add(request.user)
+                    other_ids = list(order.masters.exclude(id=request.user.id).values_list("id", flat=True))
+                    order.masters.clear()
+                    order.masters.add(request.user)
 
-                        channel_layer = get_channel_layer()
-                        evt = {"type": "sos_order_taken", "order_id": order.id, "master_user_id": request.user.id}
-                        for uid in other_ids:
-                            try:
-                                async_to_sync(channel_layer.group_send)(f"sos_orders_{uid}", {"type": "sos_order_taken", **evt})
-                            except Exception:
-                                continue
+                    channel_layer = get_channel_layer()
+                    evt = {"type": "sos_order_taken", "order_id": order.id, "master_user_id": request.user.id}
+                    for uid in other_ids:
+                        try:
+                            async_to_sync(channel_layer.group_send)(f"sos_orders_{uid}", {"type": "sos_order_taken", **evt})
+                        except Exception:
+                            continue
                 except Exception:
                     pass
 
-                # Создаем чат комнату (master initiator, driver receiver)
+                # Чат с принявшим мастером (владелец может не открывать приложение).
                 try:
-                    existing_room = ChatRoom.objects.filter(participants=master.user).filter(participants=order.user).first()
+                    existing_room = ChatRoom.objects.filter(participants=request.user).filter(participants=order.user).first()
                     if existing_room:
                         room = existing_room
                     else:
-                        room = ChatRoom.objects.create(initiator=master.user)
-                        room.participants.add(master.user, order.user)
-                    # Если в Order будет поле chat_room — свяжем позже (migrate)
+                        room = ChatRoom.objects.create(initiator=request.user)
+                        room.participants.add(request.user, order.user)
                     if hasattr(order, 'chat_room_id'):
                         order.chat_room = room
                         order.save(update_fields=['chat_room', 'updated_at'])
                 except Exception:
                     room = None
 
-                # push -> order owner
                 _safe_push(
                     order.user,
                     title='Заказ принят мастером',
@@ -1807,18 +1913,17 @@ class AcceptOrderView(APIView):
                     data={'type': 'order_accepted', 'order_id': str(order.id), 'room_id': str(room.id) if room else ''},
                 )
                 
-                # Обновляем баланс после списания
                 user_balance.refresh_from_db()
                 
                 serializer = OrderSerializer(order, context={'request': request})
                 return Response({
-                    'message': 'Заказ принят. 200 ₽ списаны с баланса мастера. Дальше переводите статусы через /workflow/.',
+                    'message': 'Заказ принят. 200 ₽ списаны с баланса мастерской. Дальше переводите статусы через /workflow/.',
                     'order': serializer.data,
                     'balance_after': float(user_balance.amount)
                 })
             else:
                 return Response({
-                    'error': 'Ошибка при списании средств с баланса',
+                    'error': 'Ошибка при списании средств с баланса мастерской',
                     'current_balance': float(user_balance.amount)
                 }, status=status.HTTP_400_BAD_REQUEST)
         
@@ -1835,9 +1940,6 @@ class CompleteOrderView(APIView):
     """
     permission_classes = [IsAuthenticated, IsMaster]
 
-    def _master(self, request):
-        return request.user.master_profiles.first()
-    
     @extend_schema(
         summary="Master: завершить заказ (Completed)",
         description="""
@@ -1907,10 +2009,6 @@ POST /api/order/5/complete/
     )
     def post(self, request, order_id):
         """Завершить заказ: COMPLETED + СБП intent для клиента (как balance/sbp-qr)."""
-        master = self._master(request)
-        if not master:
-            return Response({'error': 'Пользователь не является мастером'}, status=status.HTTP_403_FORBIDDEN)
-
         try:
             order = Order.objects.prefetch_related(
                 'order_services__master_service_item'
@@ -1918,7 +2016,7 @@ POST /api/order/5/complete/
         except Order.DoesNotExist:
             return Response({'error': 'Заказ не найден'}, status=status.HTTP_404_NOT_FOUND)
 
-        if order.master_id != master.id:
+        if not _user_operates_order(request.user, order):
             return Response(
                 {'error': 'Этот заказ назначен другому мастеру'},
                 status=status.HTTP_403_FORBIDDEN,
@@ -1936,21 +2034,27 @@ POST /api/order/5/complete/
 
         if order.status == OrderStatus.COMPLETED and order.payment_status == OrderPaymentStatus.PENDING:
             if order.sbp_payment_intent_id:
-                from django.conf import settings as dj_settings
-                from apps.accounts.sbp_qr import pay_url_to_qr_png_base64
-
-                pay_url = (getattr(dj_settings, 'SBP_QR_PAY_URL', '') or '').strip()
                 intent = order.sbp_payment_intent
                 serializer = OrderSerializer(order, context={'request': request})
+                method = order.payment_method or (
+                    'card' if is_robokassa_url(order.alfa_form_url) else 'cash'
+                )
                 return Response(
                     {
                         'message': 'Заказ уже завершён, ожидается оплата',
                         'order': serializer.data,
                         'payment': {
+                            'method': method,
                             'intent_id': str(intent.id),
                             'price': str(intent.amount),
-                            'pay_url': pay_url,
-                            'qr_image_base64': pay_url_to_qr_png_base64(pay_url) if pay_url else None,
+                            'alfa_order_id': '',
+                            'alfa_order_number': str(order.id) if method == 'card' else '',
+                            'form_url': order.alfa_form_url or None,
+                            'note': (
+                                'Клиент оплачивает по form_url (Robokassa).'
+                                if method == 'card'
+                                else 'Оплата наличными. Мастер: POST .../payment/confirm-cash/.'
+                            ),
                         },
                     },
                     status=status.HTTP_200_OK,
@@ -2023,44 +2127,127 @@ POST /api/order/5/complete/
             )
 
         amount = effective_sbp_amount(raw_total)
-
-        # Dynamic Alfa order (register.do) → orderId/formUrl
-        # If already registered earlier, reuse to avoid "orderNumber already processed".
-        if order.alfa_order_id and order.alfa_form_url:
-            alfa_order_id = order.alfa_order_id
-            order_number = order.alfa_order_number or f'order-{order.id}'
-            form_url = order.alfa_form_url
-        else:
-            order_number = order.alfa_order_number or f'order-{order.id}'
-            from django.conf import settings as dj_settings
-            gw = register_order(
-                order_number=order_number,
-                amount_kopecks=int(amount * 100),
-                description=f'CheckAvto order #{order.id}',
-                return_url=getattr(dj_settings, 'ALFA_RETURN_URL', ''),
-                fail_url=getattr(dj_settings, 'ALFA_FAIL_URL', ''),
-                session_timeout_secs=getattr(dj_settings, 'ALFA_SESSION_TIMEOUT_SECS', 900),
+        shop = order.master
+        accepts_card = bool(shop and shop.accepts_card_payment())
+        method = (order.payment_method or '').strip()
+        if not method:
+            method = OrderPaymentMethod.CARD if accepts_card else OrderPaymentMethod.CASH
+        if method == OrderPaymentMethod.CARD and not accepts_card:
+            return Response(
+                {
+                    'error': 'У мастерской не подключена своя Robokassa. Доступны только наличные.',
+                    'payment_options': [{'id': 'cash', 'title': 'Наличные'}],
+                },
+                status=status.HTTP_400_BAD_REQUEST,
             )
-            if gw.get('error') or str(gw.get('errorCode', '0')) not in ('0', '00', 0):
-                return Response({'error': 'Alfa register.do failed', 'gateway': gw}, status=status.HTTP_502_BAD_GATEWAY)
-            alfa_order_id = str(gw.get('orderId') or '').strip()
-            form_url = str(gw.get('formUrl') or '').strip()
+        if method not in (OrderPaymentMethod.CARD, OrderPaymentMethod.CASH):
+            return Response({'error': 'Укажите способ оплаты: card или cash'}, status=status.HTTP_400_BAD_REQUEST)
 
-        # Local intent (optional): used for internal tracking; do NOT show static pay_url to client.
-        try:
-            intent, _pay_url, _qr_b64 = create_order_payment_intent(order, amount=amount)
-        except ValueError as e:
-            return Response({'error': str(e)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+        order.payment_method = method
+
+        # --- Наличные: счёт без Robokassa, мастер подтвердит получение ---
+        if method == OrderPaymentMethod.CASH:
+            intent = SbpPaymentIntent.objects.create(
+                user=order.user,
+                amount=amount,
+                status=SbpPaymentIntent.STATUS_PENDING,
+            )
+            order.status = OrderStatus.COMPLETED
+            order.completed_at = timezone.now()
+            order.payment_status = OrderPaymentStatus.PENDING
+            order.sbp_payment_intent = intent
+            order.alfa_order_id = ''
+            order.alfa_order_number = ''
+            order.alfa_form_url = ''
+            order.save(update_fields=[
+                'status', 'completed_at', 'payment_status', 'payment_method',
+                'sbp_payment_intent', 'alfa_order_id', 'alfa_order_number',
+                'alfa_form_url', 'updated_at',
+            ])
+            try:
+                PaymentTransaction.objects.update_or_create(
+                    intent=intent,
+                    defaults={
+                        'kind': PaymentKind.ORDER,
+                        'status': PaymentStatus.PENDING,
+                        'initiated_by': order.user,
+                        'beneficiary': order.user,
+                        'amount': amount,
+                        'order': order,
+                        'master': order.master,
+                        'alfa_order_id': '',
+                        'alfa_order_number': '',
+                        'form_url': '',
+                    },
+                )
+            except Exception:
+                pass
+
+            _safe_push(
+                order.user,
+                title='Заказ завершён',
+                body=f'Заказ №{order.id}: оплатите наличными мастеру.',
+                data={
+                    'type': 'order_completed_payment',
+                    'order_id': str(order.id),
+                    'payment_status': str(order.payment_status),
+                    'payment_method': 'cash',
+                },
+            )
+            serializer = OrderSerializer(order, context={'request': request})
+            return Response(
+                {
+                    'message': 'Работа завершена. Ожидается оплата наличными.',
+                    'order': serializer.data,
+                    'payment': {
+                        'method': 'cash',
+                        'intent_id': str(intent.id),
+                        'price': str(amount),
+                        'calculated_total': str(raw_total),
+                        'form_url': None,
+                        'note': 'Клиент платит наличными. Мастер подтверждает получение: POST .../payment/confirm-cash/.',
+                    },
+                },
+                status=status.HTTP_200_OK,
+            )
+
+        # --- Карта: Robokassa на счёт ЭТОЙ мастерской ---
+        from apps.accounts.fake_payments import payments_are_fake
+        fake = payments_are_fake()
+        out_sum = format_out_sum(amount)
+        inv_id = int(order.id)
+        intent = SbpPaymentIntent.objects.create(
+            user=order.user,
+            amount=amount,
+            status=SbpPaymentIntent.STATUS_PENDING,
+        )
+        form_url = ''
+        if not fake:
+            try:
+                form_url = build_payment_url(
+                    out_sum=out_sum,
+                    inv_id=inv_id,
+                    description=f'CheckAvto заказ #{order.id}',
+                    shp={'Shp_order': str(order.id)},
+                    merchant=merchant_from_master(shop),
+                )
+            except RobokassaConfigError as exc:
+                intent.delete()
+                return Response({'error': str(exc)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
 
         order.status = OrderStatus.COMPLETED
+        order.completed_at = timezone.now()
         order.payment_status = OrderPaymentStatus.PENDING
         order.sbp_payment_intent = intent
-        order.alfa_order_id = alfa_order_id
-        order.alfa_order_number = order_number
+        order.alfa_order_id = ''
+        order.alfa_order_number = str(inv_id)
         order.alfa_form_url = form_url
-        order.save(update_fields=['status', 'payment_status', 'sbp_payment_intent', 'alfa_order_id', 'alfa_order_number', 'alfa_form_url', 'updated_at'])
+        order.save(update_fields=[
+            'status', 'completed_at', 'payment_status', 'payment_method',
+            'sbp_payment_intent', 'alfa_order_id', 'alfa_order_number',
+            'alfa_form_url', 'updated_at',
+        ])
 
-        # track payment transaction
         try:
             PaymentTransaction.objects.update_or_create(
                 intent=intent,
@@ -2072,8 +2259,8 @@ POST /api/order/5/complete/
                     'amount': amount,
                     'order': order,
                     'master': order.master,
-                    'alfa_order_id': alfa_order_id,
-                    'alfa_order_number': order_number,
+                    'alfa_order_id': '',
+                    'alfa_order_number': str(inv_id),
                     'form_url': form_url,
                 },
             )
@@ -2083,24 +2270,41 @@ POST /api/order/5/complete/
         _safe_push(
             order.user,
             title='Заказ завершён',
-            body=f'Заказ №{order.id}: работа завершена. Пожалуйста, перейдите к оплате.',
-            data={'type': 'order_completed_payment', 'order_id': str(order.id), 'payment_status': str(order.payment_status)},
+            body=(
+                f'Заказ №{order.id}: оплатите картой (демо-режим, деньги не списываются).'
+                if fake
+                else f'Заказ №{order.id}: оплатите картой через Robokassa.'
+            ),
+            data={
+                'type': 'order_completed_payment',
+                'order_id': str(order.id),
+                'payment_status': str(order.payment_status),
+                'payment_method': 'card',
+            },
         )
 
         serializer = OrderSerializer(order, context={'request': request})
         return Response(
             {
-                'message': 'Заказ успешно завершен. Оплата: QR для клиента (как /api/auth/balance/sbp-qr/).',
+                'message': (
+                    'Заказ завершён. Демо-оплата картой: откройте счёт и нажмите «Оплатить».'
+                    if fake
+                    else 'Заказ завершен. Оплата картой: Robokassa.'
+                ),
                 'order': serializer.data,
                 'payment': {
+                    'method': 'card',
+                    'fake': fake,
                     'intent_id': str(intent.id),
                     'price': str(amount),
                     'calculated_total': str(raw_total),
-                    'alfa_order_id': alfa_order_id,
-                    'alfa_order_number': order_number,
-                    'form_url': form_url,
+                    'alfa_order_id': '',
+                    'alfa_order_number': str(inv_id),
+                    'form_url': form_url or None,
                     'note': (
-                        'Клиент оплачивает по form_url (mdOrder). Статус: POST /api/auth/balance/alfa-order-status/.'
+                        'Демо-режим: клиент подтверждает оплату в приложении, реальные деньги не списываются.'
+                        if fake
+                        else 'Клиент оплачивает по form_url (Robokassa). Деньги на счёт магазина.'
                     ),
                 },
             },
@@ -2114,16 +2318,12 @@ class AdvanceOrderWorkflowView(APIView):
     permission_classes = [IsAuthenticated, IsMaster]
 
     def post(self, request, order_id):
-        master = request.user.master_profiles.first()
-        if not master:
-            return Response({'error': 'Пользователь не является мастером'}, status=status.HTTP_403_FORBIDDEN)
-
         try:
             order = Order.objects.get(id=order_id)
         except Order.DoesNotExist:
             return Response({'error': 'Заказ не найден'}, status=status.HTTP_404_NOT_FOUND)
 
-        if order.master_id != master.id:
+        if not _user_operates_order(request.user, order):
             return Response({'error': 'Этот заказ назначен другому мастеру'}, status=status.HTTP_403_FORBIDDEN)
 
         new_status = (request.data.get('status') or '').strip()
@@ -2139,25 +2339,111 @@ class AdvanceOrderWorkflowView(APIView):
 
         now = timezone.now()
         if new_status == OrderStatus.ON_THE_WAY:
+            if not order.assigned_employee_id:
+                return Response(
+                    {
+                        'error': 'Сначала выберите мастера-исполнителя (раздел «Мастера»).',
+                        'code': 'executor_required',
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
             order.status = new_status
             order.on_the_way_started_at = now
             order.save(update_fields=['status', 'on_the_way_started_at', 'updated_at'])
+            push_title = 'Мастер выехал'
+            push_body = f'Заказ №{order.id}: мастер выехал к вам.'
         elif new_status == OrderStatus.ARRIVED:
+            # «Я на месте» только если мастер в радиусе 500 м от клиента.
+            try:
+                master_lat = float(request.data.get('latitude'))
+                master_lon = float(request.data.get('longitude'))
+            except (TypeError, ValueError):
+                return Response(
+                    {
+                        'error': 'Для статуса arrived передайте latitude и longitude текущего местоположения.',
+                        'code': 'location_required',
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if order.latitude is None or order.longitude is None:
+                return Response(
+                    {'error': 'У заказа нет координат клиента', 'code': 'order_location_missing'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            distance_m = _haversine_km(
+                master_lat,
+                master_lon,
+                float(order.latitude),
+                float(order.longitude),
+            ) * 1000.0
+            if distance_m > 500:
+                return Response(
+                    {
+                        'error': (
+                            f'Вы слишком далеко от клиента ({int(distance_m)} м). '
+                            'Подойдите ближе (до 500 м), чтобы отметить прибытие.'
+                        ),
+                        'code': 'too_far',
+                        'distance_m': round(distance_m, 1),
+                        'max_distance_m': 500,
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
             order.status = new_status
             order.arrived_at = now
-            order.save(update_fields=['status', 'arrived_at', 'updated_at'])
-        else:
-            order.status = OrderStatus.IN_PROGRESS
+            # PIN заранее — клиент видит в заказе до начала работ.
             if not order.completion_pin:
                 order.completion_pin = generate_completion_pin()
-            order.save(update_fields=['status', 'completion_pin', 'updated_at'])
+            order.save(update_fields=['status', 'arrived_at', 'completion_pin', 'updated_at'])
+            push_title = 'Мастер на месте'
+            push_body = (
+                f'Заказ №{order.id}: мастер прибыл. '
+                f'Ваш PIN для завершения: {order.completion_pin}'
+            )
+        else:
+            order.status = OrderStatus.IN_PROGRESS
+            order.work_started_at = now
+            if not order.completion_pin:
+                order.completion_pin = generate_completion_pin()
+            order.save(update_fields=['status', 'work_started_at', 'completion_pin', 'updated_at'])
+            push_title = 'Работа начата'
+            push_body = (
+                f'Заказ №{order.id}: мастер начал работу. '
+                f'PIN для завершения: {order.completion_pin}'
+            )
+
+        push_data = {
+            'type': 'order_status',
+            'order_id': str(order.id),
+            'status': str(order.status),
+        }
+        if order.completion_pin and new_status in (OrderStatus.ARRIVED, OrderStatus.IN_PROGRESS):
+            push_data['completion_pin'] = str(order.completion_pin)
 
         _safe_push(
             order.user,
-            title='Статус заказа',
-            body=f'Заказ №{order.id}: {order.get_status_display()}.',
-            data={'type': 'order_status', 'order_id': str(order.id), 'status': str(order.status)},
+            title=push_title,
+            body=push_body,
+            data=push_data,
         )
+
+        # Realtime hint for open driver apps (best-effort).
+        try:
+            channel_layer = get_channel_layer()
+            if channel_layer is not None:
+                async_to_sync(channel_layer.group_send)(
+                    f'user_{order.user_id}',
+                    {
+                        'type': 'order.status',
+                        'data': {
+                            'order_id': order.id,
+                            'status': str(order.status),
+                            'completion_pin': order.completion_pin,
+                        },
+                    },
+                )
+        except Exception:
+            pass
 
         serializer = OrderSerializer(order, context={'request': request})
         return Response(serializer.data, status=status.HTTP_200_OK)
@@ -2254,34 +2540,102 @@ curl -X POST "https://api.example.com/api/order/5/work-completion-images/" \\
         },
     )
     def post(self, request, order_id):
-        master = request.user.master_profiles.first()
-        if not master:
-            return Response({'error': 'Пользователь не является мастером'}, status=status.HTTP_403_FORBIDDEN)
-
         try:
             order = Order.objects.get(id=order_id)
         except Order.DoesNotExist:
             return Response({'error': 'Заказ не найден'}, status=status.HTTP_404_NOT_FOUND)
 
-        if order.master_id != master.id:
+        if not _user_operates_order(request.user, order):
             return Response({'error': 'Этот заказ назначен другому мастеру'}, status=status.HTTP_403_FORBIDDEN)
 
         files = request.FILES.getlist('images')
         if not files:
             return Response({'error': 'Передайте файлы в поле images (multipart)'}, status=status.HTTP_400_BAD_REQUEST)
-        if len(files) > 15:
-            return Response({'error': 'Не более 15 файлов за один запрос'}, status=status.HTTP_400_BAD_REQUEST)
+
+        existing_count = order.work_completion_images.count()
+        max_total = 4
+        if existing_count >= max_total:
+            return Response(
+                {'error': f'Уже загружено максимум {max_total} фото'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if existing_count + len(files) > max_total:
+            return Response(
+                {
+                    'error': f'Можно загрузить ещё {max_total - existing_count} фото (максимум {max_total})',
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         created = []
         for f in files:
             img = OrderWorkCompletionImage.objects.create(order=order, image=f)
             created.append(img.id)
 
-        return Response({'message': 'Фото сохранены', 'image_ids': created}, status=status.HTTP_201_CREATED)
+        _safe_push(
+            order.user,
+            title='Фото работы',
+            body=f'Заказ №{order.id}: мастер добавил фото выполненной работы.',
+            data={'type': 'order_photos', 'order_id': str(order.id)},
+        )
+
+        return Response(
+            {
+                'message': 'Фото сохранены',
+                'image_ids': created,
+                'total_images': order.work_completion_images.count(),
+                'max_images': max_total,
+            },
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class CancelReasonsView(APIView):
+    """Список причин отмены (клиент / мастер), как выбор в Яндекс."""
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        role = (request.query_params.get('role') or 'client').strip().lower()
+        if role in ('master', 'owner', 'staff'):
+            groups = []
+            flat = []
+            labels = dict(MasterCancelReason.choices)
+            for group_id, group_title, codes in MASTER_CANCEL_REASON_GROUPS:
+                items = []
+                for code in codes:
+                    item = {
+                        'code': code,
+                        'label': labels.get(code, code),
+                        'master_fault': False,
+                        'group': group_id,
+                        'group_title': group_title,
+                    }
+                    items.append(item)
+                    flat.append(item)
+                groups.append({'id': group_id, 'title': group_title, 'items': items})
+        else:
+            groups = []
+            flat = []
+            labels = dict(ClientCancelReason.choices)
+            for group_id, group_title, codes in CLIENT_CANCEL_REASON_GROUPS:
+                items = []
+                for code in codes:
+                    item = {
+                        'code': code,
+                        'label': labels.get(code, code),
+                        'master_fault': code in CLIENT_CANCEL_MASTER_FAULT_REASONS,
+                        'group': group_id,
+                        'group_title': group_title,
+                    }
+                    items.append(item)
+                    flat.append(item)
+                groups.append({'id': group_id, 'title': group_title, 'items': items})
+        return Response({'results': flat, 'groups': groups})
 
 
 class ClientCancelOrderView(APIView):
-    """Клиент: отмена заказа с удержанием штрафа по правилам workflow."""
+    """Клиент: отмена заказа с причиной и удержанием штрафа по правилам workflow."""
 
     permission_classes = [IsAuthenticated]
 
@@ -2294,9 +2648,24 @@ class ClientCancelOrderView(APIView):
         if order.user_id != request.user.id:
             return Response({'error': 'Доступно только владельцу заказа'}, status=status.HTTP_403_FORBIDDEN)
 
+        reason = (request.data.get('cancel_reason') or request.data.get('reason') or '').strip()
+        allowed_reasons = {m.value for m in ClientCancelReason}
+        if reason not in allowed_reasons:
+            return Response(
+                {
+                    'error': f'Укажите cancel_reason. Допустимо: {", ".join(sorted(allowed_reasons))}',
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
         allowed, pct, err_msg = client_cancel_penalty_percent(order)
         if not allowed:
             return Response({'error': err_msg or 'Отмена невозможна'}, status=status.HTTP_400_BAD_REQUEST)
+
+        master_fault = reason in CLIENT_CANCEL_MASTER_FAULT_REASONS
+        if master_fault:
+            # Вина мастера — клиент не платит штраф.
+            pct = Decimal('0')
 
         base = order_amount_for_penalty(order)
         penalty_amt = (base * pct / Decimal('100')).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
@@ -2318,21 +2687,45 @@ class ClientCancelOrderView(APIView):
                     status=status.HTTP_400_BAD_REQUEST,
                 )
 
+        reason_label = dict(ClientCancelReason.choices).get(reason, reason)
         order.status = OrderStatus.CANCELLED
-        order.save(update_fields=['status', 'updated_at'])
+        order.cancel_reason = reason
+        order.cancelled_by = 'client'
+        order.save(update_fields=['status', 'cancel_reason', 'cancelled_by', 'updated_at'])
 
+        cancel_payload = {
+            'type': 'order_cancelled',
+            'order_id': str(order.id),
+            'reason': reason,
+            'cancelled_by': 'client',
+        }
+        body = f'Заказ №{order.id} отменён клиентом: {reason_label}.'
+        notified = set()
         if order.master and getattr(order.master, 'user', None):
             _safe_push(
                 order.master.user,
                 title='Заказ отменён клиентом',
-                body=f'Заказ №{order.id} отменён клиентом.',
-                data={'type': 'order_cancelled', 'order_id': str(order.id)},
+                body=body,
+                data=cancel_payload,
+            )
+            notified.add(order.master.user_id)
+        for staff_user in order.masters.all():
+            if staff_user.id in notified:
+                continue
+            notified.add(staff_user.id)
+            _safe_push(
+                staff_user,
+                title='Заказ отменён клиентом',
+                body=body,
+                data=cancel_payload,
             )
 
         serializer = OrderSerializer(order, context={'request': request})
         return Response(
             {
                 'message': 'Заказ отменён',
+                'cancel_reason': reason,
+                'master_fault': master_fault,
                 'penalty_percent': str(pct),
                 'penalty_amount': str(penalty_amt),
                 'order': serializer.data,
@@ -2347,16 +2740,12 @@ class MasterCancelAfterAcceptView(APIView):
     permission_classes = [IsAuthenticated, IsMaster]
 
     def post(self, request, order_id):
-        master = request.user.master_profiles.first()
-        if not master:
-            return Response({'error': 'Пользователь не является мастером'}, status=status.HTTP_403_FORBIDDEN)
-
         try:
             order = Order.objects.get(id=order_id)
         except Order.DoesNotExist:
             return Response({'error': 'Заказ не найден'}, status=status.HTTP_404_NOT_FOUND)
 
-        if order.master_id != master.id:
+        if not _user_operates_order(request.user, order):
             return Response({'error': 'Этот заказ назначен другому мастеру'}, status=status.HTTP_403_FORBIDDEN)
 
         reason = (request.data.get('cancel_reason') or '').strip()
@@ -2374,10 +2763,16 @@ class MasterCancelAfterAcceptView(APIView):
             OrderStatus.ACCEPTED,
             OrderStatus.ON_THE_WAY,
             OrderStatus.ARRIVED,
-            OrderStatus.IN_PROGRESS,
         ):
             return Response(
-                {'error': 'Отмена мастером в этом статусе недоступна (используйте decline для pending).'},
+                {
+                    'error': (
+                        'После начала работы отмена мастером недоступна.'
+                        if order.status == OrderStatus.IN_PROGRESS
+                        else 'Отмена мастером в этом статусе недоступна (используйте decline для pending).'
+                    ),
+                    'code': 'cancel_not_allowed',
+                },
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
@@ -2386,18 +2781,156 @@ class MasterCancelAfterAcceptView(APIView):
             order=order,
             reason=reason,
         )
+        reason_label = dict(MasterCancelReason.choices).get(reason, reason)
         order.status = OrderStatus.CANCELLED
-        order.save(update_fields=['status', 'updated_at'])
+        order.cancel_reason = reason
+        order.cancelled_by = 'master'
+        order.save(update_fields=['status', 'cancel_reason', 'cancelled_by', 'updated_at'])
 
         _safe_push(
             order.user,
             title='Заказ отменён мастером',
-            body=f'Заказ №{order.id} отменён мастером.',
-            data={'type': 'order_cancelled', 'order_id': str(order.id)},
+            body=f'Заказ №{order.id} отменён мастером: {reason_label}.',
+            data={
+                'type': 'order_cancelled',
+                'order_id': str(order.id),
+                'reason': reason,
+                'cancelled_by': 'master',
+            },
         )
 
         serializer = OrderSerializer(order, context={'request': request})
         return Response({'message': 'Заказ отменён', 'order': serializer.data}, status=status.HTTP_200_OK)
+
+
+class SetOrderPaymentMethodView(APIView):
+    """Клиент: выбрать способ оплаты card|cash (до или после complete, пока не paid)."""
+
+    permission_classes = [IsAuthenticated, IsOrderOwner]
+
+    def post(self, request, order_id):
+        try:
+            order = Order.objects.select_related('master').get(id=order_id)
+        except Order.DoesNotExist:
+            return Response({'error': 'Заказ не найден'}, status=status.HTTP_404_NOT_FOUND)
+
+        if order.user_id != request.user.id:
+            return Response({'error': 'Нет доступа'}, status=status.HTTP_403_FORBIDDEN)
+
+        if order.payment_status == OrderPaymentStatus.PAID:
+            return Response({'error': 'Заказ уже оплачен'}, status=status.HTTP_400_BAD_REQUEST)
+
+        method = (request.data.get('payment_method') or '').strip()
+        accept_cash_only = bool(request.data.get('accept_cash_only'))
+        shop = order.master
+        accepts_card = bool(shop and shop.accepts_card_payment())
+
+        if not accepts_card:
+            if method and method != OrderPaymentMethod.CASH:
+                return Response(
+                    {
+                        'error': 'У мастерской не подключена своя Robokassa. Только наличные.',
+                        'payment_options': [{'id': 'cash', 'title': 'Наличные'}],
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if not accept_cash_only and method != OrderPaymentMethod.CASH:
+                return Response(
+                    {
+                        'error': 'Подтвердите оплату наличными (accept_cash_only=true).',
+                        'requires_cash_only_consent': True,
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            method = OrderPaymentMethod.CASH
+        elif method not in (OrderPaymentMethod.CARD, OrderPaymentMethod.CASH):
+            return Response(
+                {
+                    'error': 'Укажите payment_method: card или cash',
+                    'payment_options': [
+                        {'id': 'card', 'title': 'Карта (Robokassa)'},
+                        {'id': 'cash', 'title': 'Наличные'},
+                    ],
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        order.payment_method = method
+        # Если уже выставлен счёт картой, а клиент сменил на cash — сбрасываем form_url
+        if method == OrderPaymentMethod.CASH and order.alfa_form_url:
+            order.alfa_form_url = ''
+            order.alfa_order_number = ''
+            order.save(update_fields=['payment_method', 'alfa_form_url', 'alfa_order_number', 'updated_at'])
+        else:
+            order.save(update_fields=['payment_method', 'updated_at'])
+
+        serializer = OrderSerializer(order, context={'request': request})
+        return Response(
+            {
+                'success': True,
+                'message': 'Способ оплаты обновлён',
+                'order': serializer.data,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class ConfirmCashPaymentView(APIView):
+    """Мастер: получил наличные — заказ оплачен (paid)."""
+
+    permission_classes = [IsAuthenticated, IsMaster]
+
+    def post(self, request, order_id):
+        try:
+            order = Order.objects.select_related('sbp_payment_intent', 'master', 'user').get(id=order_id)
+        except Order.DoesNotExist:
+            return Response({'error': 'Заказ не найден'}, status=status.HTTP_404_NOT_FOUND)
+
+        if not _user_operates_order(request.user, order):
+            return Response({'error': 'Этот заказ назначен другому мастеру'}, status=status.HTTP_403_FORBIDDEN)
+
+        if order.status != OrderStatus.COMPLETED:
+            return Response({'error': 'Сначала завершите работу (complete).'}, status=status.HTTP_400_BAD_REQUEST)
+
+        if order.payment_method != OrderPaymentMethod.CASH:
+            return Response(
+                {'error': 'Подтверждение наличных доступно только для payment_method=cash'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if order.payment_status == OrderPaymentStatus.PAID:
+            serializer = OrderSerializer(order, context={'request': request})
+            return Response({'message': 'Уже оплачено', 'order': serializer.data}, status=status.HTTP_200_OK)
+
+        # Не вызываем SbpPaymentIntent.complete_pending — он зачисляет UserBalance клиента.
+        intent = order.sbp_payment_intent
+        if intent and intent.status != SbpPaymentIntent.STATUS_COMPLETED:
+            intent.status = SbpPaymentIntent.STATUS_COMPLETED
+            intent.completed_at = timezone.now()
+            intent.bank_reference = f'cash:{order.id}'
+            intent.save(update_fields=['status', 'completed_at', 'bank_reference'])
+            PaymentTransaction.objects.filter(intent=intent, status=PaymentStatus.PENDING).update(
+                status=PaymentStatus.PAID
+            )
+        order.payment_status = OrderPaymentStatus.PAID
+        order.save(update_fields=['payment_status', 'updated_at'])
+
+        _safe_push(
+            order.user,
+            title='Оплата подтверждена',
+            body=f'Заказ №{order.id}: мастер подтвердил получение наличных.',
+            data={'type': 'order_payment_paid', 'order_id': str(order.id), 'payment_method': 'cash'},
+        )
+
+        serializer = OrderSerializer(order, context={'request': request})
+        return Response(
+            {
+                'success': True,
+                'message': 'Наличные получены. Заказ оплачен.',
+                'order': serializer.data,
+            },
+            status=status.HTTP_200_OK,
+        )
 
 
 class ResendOrderPaymentView(APIView):
@@ -2417,16 +2950,12 @@ class ResendOrderPaymentView(APIView):
         responses={200: {"type": "object"}, 400: {"type": "object"}, 403: {"type": "object"}, 404: {"type": "object"}, 502: {"type": "object"}},
     )
     def post(self, request, order_id):
-        master = request.user.master_profiles.first()
-        if not master:
-            return Response({'error': 'Пользователь не является мастером'}, status=status.HTTP_403_FORBIDDEN)
-
         try:
             order = Order.objects.prefetch_related('order_services__master_service_item').get(id=order_id)
         except Order.DoesNotExist:
             return Response({'error': 'Заказ не найден'}, status=status.HTTP_404_NOT_FOUND)
 
-        if order.master_id != master.id:
+        if not _user_operates_order(request.user, order):
             return Response({'error': 'Этот заказ назначен другому мастеру'}, status=status.HTTP_403_FORBIDDEN)
 
         if order.status != OrderStatus.COMPLETED:
@@ -2436,6 +2965,19 @@ class ResendOrderPaymentView(APIView):
             serializer = OrderSerializer(order, context={'request': request})
             return Response({'message': 'Заказ уже оплачен', 'order': serializer.data}, status=status.HTTP_200_OK)
 
+        if (order.payment_method or '') == OrderPaymentMethod.CASH:
+            return Response(
+                {'error': 'Для наличных resend не нужен. Мастер подтверждает: POST .../payment/confirm-cash/.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        shop = order.master
+        if not (shop and shop.accepts_card_payment()):
+            return Response(
+                {'error': 'У мастерской не подключена своя Robokassa. Только наличные.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
         if not order.order_services.exists():
             return Response({'error': 'Добавьте услуги к заказу перед оплатой'}, status=status.HTTP_400_BAD_REQUEST)
 
@@ -2444,39 +2986,40 @@ class ResendOrderPaymentView(APIView):
             return Response({'error': 'Сумма заказа по услугам должна быть больше 0'}, status=status.HTTP_400_BAD_REQUEST)
 
         amount = effective_sbp_amount(raw_total)
+        from apps.accounts.fake_payments import payments_are_fake
+        fake = payments_are_fake()
+        out_sum = format_out_sum(amount)
+        inv_id = int(order.id)
+        order.payment_method = OrderPaymentMethod.CARD
 
-        # новый уникальный orderNumber (Alfa ограничивает 32 символа)
-        suffix = uuid.uuid4().hex[:8]
-        order_number = f'order-{order.id}-{suffix}'[:32]
-
-        from django.conf import settings as dj_settings
-        gw = register_order(
-            order_number=order_number,
-            amount_kopecks=int(amount * 100),
-            description=f'CheckAvto order #{order.id} (resend)',
-            return_url=getattr(dj_settings, 'ALFA_RETURN_URL', ''),
-            fail_url=getattr(dj_settings, 'ALFA_FAIL_URL', ''),
-            session_timeout_secs=getattr(dj_settings, 'ALFA_SESSION_TIMEOUT_SECS', 900),
-        )
-        if gw.get('error') or str(gw.get('errorCode', '0')) not in ('0', '00', 0):
-            return Response({'error': 'Alfa register.do failed', 'gateway': gw}, status=status.HTTP_502_BAD_GATEWAY)
-
-        alfa_order_id = str(gw.get('orderId') or '').strip()
-        form_url = str(gw.get('formUrl') or '').strip()
-
-        # новый internal intent (актуальная попытка оплаты)
         intent = SbpPaymentIntent.objects.create(
             user=order.user,
             amount=amount,
             status=SbpPaymentIntent.STATUS_PENDING,
         )
+        form_url = ''
+        if not fake:
+            try:
+                form_url = build_payment_url(
+                    out_sum=out_sum,
+                    inv_id=inv_id,
+                    description=f'CheckAvto заказ #{order.id}',
+                    shp={'Shp_order': str(order.id)},
+                    merchant=merchant_from_master(shop),
+                )
+            except RobokassaConfigError as exc:
+                intent.delete()
+                return Response({'error': str(exc)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
 
         order.payment_status = OrderPaymentStatus.PENDING
         order.sbp_payment_intent = intent
-        order.alfa_order_id = alfa_order_id
-        order.alfa_order_number = order_number
+        order.alfa_order_id = ''
+        order.alfa_order_number = str(inv_id)
         order.alfa_form_url = form_url
-        order.save(update_fields=['payment_status', 'sbp_payment_intent', 'alfa_order_id', 'alfa_order_number', 'alfa_form_url', 'updated_at'])
+        order.save(update_fields=[
+            'payment_status', 'payment_method', 'sbp_payment_intent',
+            'alfa_order_id', 'alfa_order_number', 'alfa_form_url', 'updated_at',
+        ])
 
         try:
             PaymentTransaction.objects.update_or_create(
@@ -2489,8 +3032,8 @@ class ResendOrderPaymentView(APIView):
                     'amount': amount,
                     'order': order,
                     'master': order.master,
-                    'alfa_order_id': alfa_order_id,
-                    'alfa_order_number': order_number,
+                    'alfa_order_id': '',
+                    'alfa_order_number': str(inv_id),
                     'form_url': form_url,
                 },
             )
@@ -2501,16 +3044,73 @@ class ResendOrderPaymentView(APIView):
         return Response(
             {
                 'success': True,
-                'message': 'Новая оплата создана (resend).',
+                'message': 'Новая оплата создана (resend, Robokassa).',
                 'order': serializer.data,
                 'payment': {
+                    'method': 'card',
+                    'fake': fake,
                     'intent_id': str(intent.id),
                     'price': str(amount),
                     'calculated_total': str(raw_total),
-                    'alfa_order_id': alfa_order_id,
-                    'alfa_order_number': order_number,
-                    'form_url': form_url,
+                    'alfa_order_id': '',
+                    'alfa_order_number': str(inv_id),
+                    'form_url': form_url or None,
                 },
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class FakePayOrderView(APIView):
+    """Клиент: демо-оплата картой без реального шлюза (PAYMENTS_FAKE)."""
+
+    permission_classes = [IsAuthenticated, IsOrderOwner]
+
+    def post(self, request, order_id):
+        from apps.accounts.fake_payments import mark_order_paid_fake, payments_are_fake
+
+        if not payments_are_fake():
+            return Response(
+                {'error': 'Демо-оплата выключена'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        try:
+            order = Order.objects.select_related('sbp_payment_intent', 'master', 'user').get(id=order_id)
+        except Order.DoesNotExist:
+            return Response({'error': 'Заказ не найден'}, status=status.HTTP_404_NOT_FOUND)
+
+        if order.user_id != request.user.id:
+            return Response({'error': 'Нет доступа'}, status=status.HTTP_403_FORBIDDEN)
+
+        if order.status != OrderStatus.COMPLETED:
+            return Response(
+                {'error': 'Оплатить можно только завершённый заказ'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if order.payment_status == OrderPaymentStatus.PAID:
+            serializer = OrderSerializer(order, context={'request': request})
+            return Response({'success': True, 'message': 'Уже оплачено', 'order': serializer.data})
+
+        if (order.payment_method or OrderPaymentMethod.CARD) == OrderPaymentMethod.CASH:
+            return Response(
+                {'error': 'Для наличных мастер подтверждает получение сам'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        mark_order_paid_fake(order)
+        _safe_push(
+            order.user,
+            title='Оплата прошла успешно',
+            body=f'Заказ №{order.id}: демо-оплата подтверждена.',
+            data={'type': 'order_payment_paid', 'order_id': str(order.id)},
+        )
+        serializer = OrderSerializer(order, context={'request': request})
+        return Response(
+            {
+                'success': True,
+                'fake': True,
+                'message': 'Демо-оплата прошла. Реальные деньги не списывались.',
+                'order': serializer.data,
             },
             status=status.HTTP_200_OK,
         )
@@ -3044,23 +3644,7 @@ GET /api/order/available/?master_id=5&radius=10&page=2&page_size=20
                 category_id = int(category_filter)
                 category = Category.objects.get(id=category_id)
                 
-                # Если это by_order категория - используем smart filter через service_type
-                if category.type_category == 'by_order':
-                    category_conditions = Q()
-                    
-                    if category.service_type:
-                        # Ищем заказы с похожим service_type
-                        category_conditions |= Q(category__service_type__icontains=category.service_type)
-                    
-                    if category.name:
-                        # Также ищем по имени категории
-                        category_conditions |= Q(category__name__icontains=category.name)
-                    
-                    if category_conditions:
-                        orders = orders.filter(category_conditions)
-                else:
-                    # Для других типов - прямой фильтр по ID
-                    orders = orders.filter(category__id=category_id)
+                orders = apply_order_category_filter(orders, category_id)
                     
             except Category.DoesNotExist:
                 pass
@@ -3177,6 +3761,7 @@ class AddServicesToOrderView(APIView):
         order_id = serializer.validated_data['order_id']
         services_list = serializer.validated_data['services_list']
         discount = serializer.validated_data.get('discount', 0.00)
+        replace = bool(request.data.get('replace') or request.data.get('replace_services'))
         
         # Получаем заказ
         try:
@@ -3189,7 +3774,10 @@ class AddServicesToOrderView(APIView):
         
         # Обновляем скидку в заказе
         order.discount = discount
-        order.save()
+        order.save(update_fields=['discount', 'updated_at'])
+
+        if replace:
+            OrderService.objects.filter(order=order).delete()
         
         # Создаем связи OrderService
         from apps.master.models import MasterServiceItems
@@ -3209,15 +3797,34 @@ class AddServicesToOrderView(APIView):
         
         # Сериализуем результат
         result_serializer = OrderServiceSerializer(created_services, many=True)
+        total = None
+        try:
+            total = str(compute_order_services_total(order))
+        except Exception:
+            total = None
 
         # push -> order owner
         _safe_push(
             order.user,
-            title='Услуги добавлены',
-            body=f'Заказ №{order.id}: к заказу добавлены услуги. Проверьте состав и итоговую стоимость.',
-            data={'type': 'order_services_added', 'order_id': str(order.id)},
+            title='Услуги обновлены' if replace else 'Услуги добавлены',
+            body=(
+                f'Заказ №{order.id}: состав услуг обновлён.'
+                + (f' Итого: {total} ₽.' if total else ' Проверьте итоговую стоимость.')
+            ),
+            data={
+                'type': 'order_services_added',
+                'order_id': str(order.id),
+                'total': total or '',
+            },
         )
-        return Response(result_serializer.data, status=status.HTTP_201_CREATED)
+        return Response(
+            {
+                'services': result_serializer.data,
+                'total': total,
+                'replaced': replace,
+            },
+            status=status.HTTP_201_CREATED,
+        )
 
 
 class MasterServicesListView(APIView):
@@ -3403,6 +4010,11 @@ class AddMastersToOrderView(APIView):
         
         order_id = serializer.validated_data['order_id']
         master_ids = serializer.validated_data['master_ids']
+        set_executor = bool(
+            request.data.get('set_executor')
+            or request.data.get('as_executor')
+            or request.query_params.get('set_executor')
+        )
         
         # Получаем заказ
         try:
@@ -3411,6 +4023,12 @@ class AddMastersToOrderView(APIView):
             return Response(
                 {'error': f'Заказ с ID {order_id} не найден'},
                 status=status.HTTP_404_NOT_FOUND
+            )
+
+        if not _user_operates_order(request.user, order):
+            return Response(
+                {'error': 'Этот заказ назначен другому мастеру'},
+                status=status.HTTP_403_FORBIDDEN,
             )
         
         # Добавляем мастеров к заказу (ManyToMany)
@@ -3426,6 +4044,19 @@ class AddMastersToOrderView(APIView):
                 )
             except User.DoesNotExist:
                 continue
+
+        if set_executor and master_ids:
+            executor_id = master_ids[0]
+            try:
+                executor = User.objects.get(id=executor_id)
+            except User.DoesNotExist:
+                return Response(
+                    {'error': 'Исполнитель не найден'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            order.assigned_employee = executor
+            order.masters.add(executor)
+            order.save(update_fields=['assigned_employee', 'updated_at'])
         
         # Возвращаем обновленный заказ
         order.refresh_from_db()
